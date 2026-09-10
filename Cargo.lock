@@ -2004,10 +2004,21 @@ dependencies = [
 name = "modmgr-core"
 version = "0.1.0"
 dependencies = [
+ "modmgr-oodle",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "toml 0.8.2",
+]
+
+[[package]]
+name = "modmgr-oodle"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "tempfile",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
