@@ -1,0 +1,98 @@
+# EA Mod Manager (рабочее название)
+
+Кроссплатформенный (нативно для Linux) мод-менеджер для игр на движке
+**Frostbite** (Battlefield, Mass Effect, Dragon Age, Need for Speed,
+FIFA/EA Sports FC и др.) — духовный аналог
+[FrostyModManager](https://github.com/CadeEvs/FrostyToolsuite), но
+рассчитанный на Linux как основную платформу (запуск игр через Proton/Wine,
+EA App через Lutris/Heroic/Bottles), без необходимости в Windows-хосте.
+
+## Зачем
+
+FrostyModManager — де-факто стандарт для моддинга Frostbite-игр, но:
+
+- он написан под .NET/WPF и на Linux работает только через Wine, с
+  ограничениями (DLL-инъекция в процесс игры, доступ к реестру Windows,
+  пути в стиле Windows);
+- нет нормальной интеграции с Linux-лаунчерами игр (Steam Proton prefix,
+  Lutris, Heroic Games Launcher для EA App);
+- нет CLI/скриптуемости для автоматизации (CI сборки модпаков, батч-установка).
+
+Цель проекта — сделать инструмент, который на Linux работает "из коробки",
+без Wine-обвязки вокруг самого менеджера (хотя патчимая игра всё ещё может
+идти под Proton).
+
+## Статус проекта
+
+**v0.1.0 — MVP: GUI/CLI без установки модов.** Референсная игра —
+**Need for Speed Heat**. Research spike фазы 0 продвинулся далеко (реальный
+механизм установки модов у игры найден и понят, формат `.sb`/`.toc`/сжатия
+разобран — см. [ROADMAP](docs/ROADMAP.md)), но install-engine (реальное
+применение мода к игре) **не реализован**: он упирается не в отсутствие
+кода, а в нерешённый реверс формата EBX-дельты внутри `.fbmod` — какие
+конкретно байты мод меняет в ассете игры. Это открытая research-задача без
+предсказуемого срока, см. [FILE_FORMATS.md](docs/FILE_FORMATS.md).
+
+Что уже работает:
+- `modmgr-core::fbmod` — читает реальные `.fbmod` моды (проверено на 7
+  файлах NitroPower_*.fbmod): имя, категория, версия, описание, список
+  путей ассетов, которые мод патчит.
+- `modmgr-core::steam` + `modmgr-core::frostbite_games` — находит
+  установленные Steam-игры и фильтрует их по курируемому списку известных
+  Frostbite-игр.
+- `modmgr-core::profile` — modlist-профиль (список модов + порядок) в TOML.
+- `modmgr` (CLI): `modmgr games list [--all]`, `modmgr mod inspect
+  <файл.fbmod>`.
+- GUI (Tauri + Svelte): навигация `home → game → profile` — выбор игры,
+  создание/выбор профиля, управление списком модов (добавление из
+  `.fbmod`, включение/выключение, порядок загрузки, удаление), запуск игры
+  через Steam. Кнопка запуска **не применяет моды** — см. выше.
+
+Чего нет: install-engine (см. выше). См. [ROADMAP](docs/ROADMAP.md) для
+статуса по пунктам.
+
+### Запуск
+
+CLI/core:
+```sh
+cd ea_mod_manager
+cargo build --workspace
+cargo test --workspace
+cargo run -p modmgr -- games list
+cargo run -p modmgr -- mod inspect /путь/к/Mod.fbmod
+```
+
+GUI (разработка):
+```sh
+cd gui
+npm install
+npm run tauri dev
+```
+
+GUI (собрать AppImage):
+```sh
+cd gui
+npm run tauri build
+```
+
+## Документация
+
+- [VISION.md](docs/VISION.md) — цели, принципы, нецели, целевая аудитория.
+- [ARCHITECTURE.md](docs/ARCHITECTURE.md) — компоненты, поток данных,
+  открытые технические вопросы.
+- [FILE_FORMATS.md](docs/FILE_FORMATS.md) — форматы Frostbite (superbundle,
+  cas, ebx, res, chunk) и форматы модов (.fbmod и наш собственный, если
+  потребуется).
+- [ROADMAP.md](docs/ROADMAP.md) — этапы разработки.
+- [CONTRIBUTING.md](../ea_mod_manager/CONTRIBUTING.md) — как участвовать,
+  стиль кода, процесс review.
+
+## Стек
+
+- **Rust** — ядро: парсинг форматов Frostbite, патчинг, CLI.
+- **Tauri** — GUI-обвязка (WebView + Rust backend), нативная сборка под
+  Linux (AppImage/Flatpak), без Electron-overhead.
+
+## Лицензия
+
+MIT, см. [LICENSE](LICENSE).
