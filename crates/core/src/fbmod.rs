@@ -52,17 +52,17 @@ pub enum FbModError {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct FbModManifest {
-    /// Target game/tool profile (e.g. `NeedForSpeedHeat`). Always `None`
-    /// for now — it's stored length-prefixed, not NUL-terminated, so this
-    /// NUL-scanning parser can't see it yet. See module docs and
-    /// `docs/FILE_FORMATS.md`.
+    /// Target game/tool profile (e.g. `NeedForSpeedHeat`). Read from the
+    /// structured header (see [`parse_header`]); `None` when only the
+    /// content-based fallback could parse the file.
     pub profile: Option<String>,
     pub name: Option<String>,
     pub category: Option<String>,
     pub mod_version: Option<String>,
     pub description: Option<String>,
-    /// The short tag observed between the mod name and category (e.g.
-    /// `"hex"` in real samples). Meaning not established yet.
+    /// The field between the mod name and category (e.g. `"hex"`,
+    /// `"AntiLoser"`) — the mod's author, per `FrostyModWriter`'s field
+    /// order (see [`parse_header`]). Name kept for compatibility.
     pub unknown_tag: Option<String>,
     /// Asset paths this mod touches, e.g.
     /// `vehicles/tuning/performanceupgrades/nos/nos_6_power_config`.
@@ -77,6 +77,15 @@ pub fn parse(path: impl AsRef<Path>) -> Result<FbModManifest, FbModError> {
 pub fn parse_bytes(data: &[u8]) -> Result<FbModManifest, FbModError> {
     if !data.starts_with(MAGIC) {
         return Err(FbModError::InvalidMagic);
+    }
+
+    if let Some(header) = parse_header(data) {
+        let mut manifest = header.manifest;
+        manifest.asset_paths = extract_nul_terminated_strings(&data[header.end..])
+            .into_iter()
+            .filter(|s| is_asset_pathish(s))
+            .collect();
+        return Ok(manifest);
     }
 
     let strings = extract_nul_terminated_strings(&data[MAGIC.len()..]);
@@ -102,6 +111,78 @@ pub fn parse_bytes(data: &[u8]) -> Result<FbModManifest, FbModError> {
         .collect();
 
     Ok(manifest)
+}
+
+/// The structured header every real `.fbmod` sample has (all 15 on the dev
+/// machine, format versions 4 and 5; matches `FrostyModWriter` in the open
+/// FrostyToolsuite source), parsed by position:
+///
+/// ```text
+/// "FROSTY" 00 01 | u32 version | u64 dataOffset | u32 dataCount
+/// | 7-bit-varint-length profile ("NeedForSpeedHeat") | u32 gameVersion
+/// | NUL-terminated: title, author, category, version, description
+/// ```
+///
+/// Positional parsing matters here: the content-based fallback below takes
+/// "the first five printable strings", which breaks whenever `dataOffset`'s
+/// bytes happen to be printable (`SpeedLimitRemover.fbmod`: `71 43` →
+/// name `"qC"`) or the description is empty (every field shifts by one).
+/// `None` if the bytes don't fit this shape — the caller then falls back.
+struct Header {
+    manifest: FbModManifest,
+    /// Offset just past the description's NUL.
+    end: usize,
+}
+
+fn parse_header(data: &[u8]) -> Option<Header> {
+    let mut pos = MAGIC.len();
+    if data.get(pos..pos + 2)? != [0, 1] {
+        return None;
+    }
+    pos += 2;
+    let version = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?);
+    if !(1..=16).contains(&version) {
+        return None;
+    }
+    pos += 4 + 8 + 4; // version, dataOffset, dataCount
+
+    // .NET BinaryWriter string: 7-bit varint length, then the bytes.
+    let mut len = 0usize;
+    for shift in (0..35).step_by(7) {
+        let b = *data.get(pos)?;
+        pos += 1;
+        len |= ((b & 0x7f) as usize) << shift;
+        if b & 0x80 == 0 {
+            break;
+        }
+    }
+    let profile = data.get(pos..pos + len)?;
+    if len == 0 || len > 256 || !profile.iter().all(|b| (0x20..=0x7e).contains(b)) {
+        return None;
+    }
+    let profile = String::from_utf8_lossy(profile).into_owned();
+    pos += len + 4; // profile, gameVersion
+
+    let mut fields = Vec::with_capacity(METADATA_FIELD_COUNT);
+    for _ in 0..METADATA_FIELD_COUNT {
+        let rest = data.get(pos..)?;
+        let nul = rest.iter().position(|&b| b == 0)?;
+        fields.push(String::from_utf8_lossy(&rest[..nul]).trim().to_string());
+        pos += nul + 1;
+    }
+    let non_empty = |s: &String| (!s.is_empty()).then(|| s.clone());
+    Some(Header {
+        manifest: FbModManifest {
+            profile: Some(profile),
+            name: non_empty(&fields[0]),
+            unknown_tag: non_empty(&fields[1]),
+            category: non_empty(&fields[2]),
+            mod_version: non_empty(&fields[3]),
+            description: non_empty(&fields[4]),
+            asset_paths: Vec::new(),
+        },
+        end: pos,
+    })
 }
 
 fn extract_nul_terminated_strings(data: &[u8]) -> Vec<String> {
@@ -763,6 +844,30 @@ mod tests {
                 assert_eq!(block.len() as u32, 8 + header.buffer_size);
             }
         }
+    }
+
+    #[test]
+    fn structured_header_survives_printable_offset_bytes_and_empty_description() {
+        // Shape of the real SpeedLimitRemover.fbmod: dataOffset 0x4371
+        // ("qC" in ASCII) and an empty description.
+        let mut data = Vec::new();
+        data.extend_from_slice(b"FROSTY\x00\x01");
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&0x4371u64.to_le_bytes());
+        data.extend_from_slice(&0x82u32.to_le_bytes());
+        data.push(16);
+        data.extend_from_slice(b"NeedForSpeedHeat");
+        data.extend_from_slice(&0x0019ea31u32.to_le_bytes());
+        data.extend_from_slice(b"Speed Limit Removal\0AntiLoser\0Gameplay\x001.0\0\0");
+        data.extend_from_slice(b"Icon\0\x01\x02\0vehicles/tuning/speed_config\0");
+        let m = parse_bytes(&data).unwrap();
+        assert_eq!(m.profile.as_deref(), Some("NeedForSpeedHeat"));
+        assert_eq!(m.name.as_deref(), Some("Speed Limit Removal"));
+        assert_eq!(m.unknown_tag.as_deref(), Some("AntiLoser"));
+        assert_eq!(m.category.as_deref(), Some("Gameplay"));
+        assert_eq!(m.mod_version.as_deref(), Some("1.0"));
+        assert_eq!(m.description, None);
+        assert_eq!(m.asset_paths, ["vehicles/tuning/speed_config"]);
     }
 
     #[test]
