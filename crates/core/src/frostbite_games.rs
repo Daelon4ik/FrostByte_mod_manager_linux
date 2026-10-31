@@ -41,6 +41,18 @@ pub fn is_known_frostbite_app_id(app_id: &str) -> bool {
     KNOWN_FROSTBITE_GAMES.iter().any(|(id, _)| *id == app_id)
 }
 
+/// Steam App IDs the install-engine actually supports. Every format detail
+/// it relies on (`layout.toc`, superbundle layout, `-dataPath` launch) was
+/// reverse-engineered and verified on NFS Heat only — other Frostbite games
+/// are listed by [`filter_frostbite_games`] but can't have mods applied yet
+/// (see `docs/ROADMAP.md`, Фаза 3).
+const INSTALL_SUPPORTED_APP_IDS: &[&str] = &["1222680"];
+
+/// Whether [`crate::install`] supports this game.
+pub fn is_install_supported(app_id: &str) -> bool {
+    INSTALL_SUPPORTED_APP_IDS.contains(&app_id)
+}
+
 /// Keeps only the games in `games` whose `app_id` is a known Frostbite game.
 pub fn filter_frostbite_games(games: Vec<crate::steam::SteamGame>) -> Vec<crate::steam::SteamGame> {
     games

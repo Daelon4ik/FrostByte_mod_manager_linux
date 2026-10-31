@@ -68,9 +68,64 @@ impl Profile {
     }
 }
 
+/// How one enabled mod overlaps with the others. See [`analyze_conflicts`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModConflicts {
+    /// Positions (in the input) of the other mods touching at least one of
+    /// the same assets.
+    pub conflicts_with: Vec<usize>,
+    /// How many of this mod's assets a later mod also patches — and so wins,
+    /// since later mods win ties in the install-engine.
+    pub overridden_assets: usize,
+}
+
+/// Asset-level overlap between mods, given each enabled mod's asset paths in
+/// load order (as [`Profile::active_mods_in_order`] returns them).
+pub fn analyze_conflicts<S: AsRef<str>>(asset_sets: &[Vec<S>]) -> Vec<ModConflicts> {
+    use std::collections::{BTreeSet, HashMap, HashSet};
+
+    let mut owners: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, assets) in asset_sets.iter().enumerate() {
+        let unique: HashSet<&str> = assets.iter().map(AsRef::as_ref).collect();
+        for asset in unique {
+            owners.entry(asset).or_default().push(i);
+        }
+    }
+    let mut out = vec![ModConflicts::default(); asset_sets.len()];
+    let mut partners: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); asset_sets.len()];
+    for mods in owners.values().filter(|m| m.len() > 1) {
+        let last = *mods.iter().max().expect("non-empty");
+        for &i in mods {
+            if i != last {
+                out[i].overridden_assets += 1;
+            }
+            partners[i].extend(mods.iter().copied().filter(|&j| j != i));
+        }
+    }
+    for (o, p) in out.iter_mut().zip(partners) {
+        o.conflicts_with = p.into_iter().collect();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflicts_report_partners_and_assets_lost_to_later_mods() {
+        let sets = vec![
+            vec!["a", "b", "c", "a"],
+            vec!["d"],
+            vec!["b", "c", "e"],
+            vec!["c"],
+        ];
+        let c = analyze_conflicts(&sets);
+        assert_eq!(c[0], ModConflicts { conflicts_with: vec![2, 3], overridden_assets: 2 });
+        assert_eq!(c[1], ModConflicts::default());
+        assert_eq!(c[2], ModConflicts { conflicts_with: vec![0, 3], overridden_assets: 1 });
+        assert_eq!(c[3], ModConflicts { conflicts_with: vec![0, 2], overridden_assets: 0 });
+    }
 
     #[test]
     fn round_trips_through_toml() {

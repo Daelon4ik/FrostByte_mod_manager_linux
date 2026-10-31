@@ -408,11 +408,37 @@ pub struct InstallReport {
     pub content_unresolved: Vec<String>,
 }
 
+/// Coarse progress of [`install_mods_with_progress`], reported at the start
+/// of each stage. Mod parsing and asset location dominate the run time on
+/// large packs (tens of seconds), so those are the stages worth showing.
+#[derive(Debug, Clone, Copy)]
+pub enum InstallProgress<'a> {
+    /// Parsing mod `index` (0-based) of `total`.
+    ParsingMod { index: usize, total: usize, name: &'a str },
+    /// Scanning the game's superbundles for the `assets` targeted assets.
+    LocatingAssets { assets: usize },
+    /// Rebuilding patched superbundle `index` (0-based) of `total`.
+    WritingSuperbundle { index: usize, total: usize, name: &'a str },
+    /// Writing placeholders, cas files, `mods.json`, `layout.toc`, `initfs`.
+    WritingLayer,
+    /// Symlinking the game's untouched files into the layer.
+    LinkingGameFiles,
+}
+
 /// Installs `mods` (in load order) into `game_root`'s `ModData/Default/
 /// patch/` layer, replacing whatever mod layer (ours or Frosty's) was there
 /// before. Passing an empty `mods` slice regenerates an all-placeholder
 /// layer with no active mods - a clean uninstall.
 pub fn install_mods(game_root: &Path, mods: &[ModSource]) -> Result<InstallReport, InstallError> {
+    install_mods_with_progress(game_root, mods, |_| {})
+}
+
+/// [`install_mods`], calling `progress` as each stage starts.
+pub fn install_mods_with_progress(
+    game_root: &Path,
+    mods: &[ModSource],
+    mut progress: impl FnMut(InstallProgress<'_>),
+) -> Result<InstallReport, InstallError> {
     // 1. Parse every mod's payload, merging by asset path (later mod wins).
     // Assets whose content block couldn't be matched to a record by sha1
     // (see `PatchedAsset::block`'s docs - happens on larger, mixed-asset
@@ -421,7 +447,12 @@ pub fn install_mods(game_root: &Path, mods: &[ModSource]) -> Result<InstallRepor
     // caller can tell the user which assets were left untouched.
     let mut merged: HashMap<String, PatchedAsset> = HashMap::new();
     let mut content_unresolved: Vec<String> = Vec::new();
-    for m in mods {
+    for (index, m) in mods.iter().enumerate() {
+        progress(InstallProgress::ParsingMod {
+            index,
+            total: mods.len(),
+            name: &m.name,
+        });
         let assets = fbmod::parse_patch_payload(&m.fbmod_path).map_err(|source| InstallError::FbMod {
             path: m.fbmod_path.clone(),
             source,
@@ -439,6 +470,7 @@ pub fn install_mods(game_root: &Path, mods: &[ModSource]) -> Result<InstallRepor
 
     // 2. Find which bundle currently holds each targeted asset.
     let wanted: HashSet<&str> = merged.keys().map(String::as_str).collect();
+    progress(InstallProgress::LocatingAssets { assets: wanted.len() });
     let located = locate_assets(game_root, &layout, &wanted)?;
 
     // Assets the mod targets that don't exist in this game install at all
@@ -536,7 +568,12 @@ pub fn install_mods(game_root: &Path, mods: &[ModSource]) -> Result<InstallRepor
     let mut superbundles_patched: Vec<String> = patched_superbundles.iter().map(|s| s.to_string()).collect();
     superbundles_patched.sort();
 
-    for superbundle_name in &superbundles_patched {
+    for (sb_index, superbundle_name) in superbundles_patched.iter().enumerate() {
+        progress(InstallProgress::WritingSuperbundle {
+            index: sb_index,
+            total: superbundles_patched.len(),
+            name: superbundle_name,
+        });
         let base = write_bases[superbundle_name.as_str()];
         let other_base = match base {
             Base::Patch => Base::Data,
@@ -666,6 +703,7 @@ pub fn install_mods(game_root: &Path, mods: &[ModSource]) -> Result<InstallRepor
     }
 
     // 6. 0-byte placeholders for every untouched superbundle.
+    progress(InstallProgress::WritingLayer);
     for superbundle_name in &layout.superbundles {
         if patched_superbundles.contains(superbundle_name.as_str()) {
             continue;
@@ -748,6 +786,7 @@ pub fn install_mods(game_root: &Path, mods: &[ModSource]) -> Result<InstallRepor
     // directory on a case-sensitive filesystem - which the case-insensitive
     // lookup the game does through Wine could then resolve to instead of
     // ours, silently shadowing the patched files.
+    progress(InstallProgress::LinkingGameFiles);
     let base_dir = game_root.join(layout_base.dir_name());
     let mut dirs = vec![base_dir.clone()];
     while let Some(dir) = dirs.pop() {
