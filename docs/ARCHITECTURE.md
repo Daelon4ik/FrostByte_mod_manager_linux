@@ -108,7 +108,15 @@ Frosty 1.0.6.2) схема гораздо проще:
    машине подтверждено (мод `NitroPower_2x` из `mods.json` реально
    собран).
 
-**Вывод: DLL-инъекция, `-datapath`, shim.exe и OverlayFS не нужны вообще.**
+> **Исправление (2026-09-24, подтверждено повторно 2026-10-31):** пункт 3
+> выше неверен — без `-dataPath ModData/Default` игра читает ванильный
+> `Patch/` и `ModData` не трогает вообще (см. ROADMAP, обновление
+> 2026-09-24). Лаунчер (`modmgr_core::launch`) передаёт этот аргумент сам
+> через `steam -applaunch <id> -dataPath ModData/Default`; запуск «без
+> модов» — тот же запуск без аргумента. Ниже «`-datapath` не нужен»
+> читать как «shim.exe/инъекция не нужны, а `-dataPath` нужен».
+
+**Вывод: DLL-инъекция, shim.exe и OverlayFS не нужны вообще.**
 Наш install-engine должен уметь:
 - писать/поддерживать `ModData/Default/patch/mods.json` (тривиально,
   формат plain JSON);
