@@ -1,10 +1,11 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
-  import type { SteamGame } from "./types";
+  import type { GameInfo } from "./types";
+  import { errText } from "./util";
 
-  export let onSelect: (game: SteamGame) => void;
+  export let onSelect: (game: GameInfo) => void;
 
-  let games: SteamGame[] = [];
+  let games: GameInfo[] = [];
   let loading = false;
   let error: string | null = null;
 
@@ -12,9 +13,9 @@
     loading = true;
     error = null;
     try {
-      games = await invoke<SteamGame[]>("list_games");
+      games = await invoke<GameInfo[]>("list_games");
     } catch (e) {
-      error = String(e);
+      error = errText(e);
       games = [];
     } finally {
       loading = false;
@@ -35,14 +36,19 @@
   {#if error}
     <p class="error">{error}</p>
   {:else if !loading && games.length === 0}
-    <p class="empty">Frostbite-игры не найдены.</p>
+    <p class="muted">Frostbite-игры не найдены.</p>
   {:else}
     <ul class="games">
       {#each games as game (game.app_id)}
         <li>
           <button class="game-row" on:click={() => onSelect(game)}>
-            <span class="name">{game.name}</span>
-            <span class="path">{game.install_dir}</span>
+            <span class="name">
+              {game.name}
+              {#if !game.install_supported}
+                <span class="badge warn">установка модов пока не поддерживается</span>
+              {/if}
+            </span>
+            <span class="mono">{game.install_dir}</span>
           </button>
         </li>
       {/each}
@@ -74,22 +80,15 @@
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 0.15rem;
-    padding: 0.6rem 0.8rem;
+    gap: 0.2rem;
+    padding: 0.55rem 0.8rem;
     text-align: left;
   }
   .name {
     font-weight: 600;
-  }
-  .path {
-    font-family: monospace;
-    font-size: 0.8em;
-    opacity: 0.7;
-  }
-  .error {
-    color: #e05a5a;
-  }
-  .empty {
-    opacity: 0.7;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
   }
 </style>
