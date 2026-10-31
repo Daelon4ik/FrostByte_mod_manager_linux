@@ -1,6 +1,7 @@
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use modmgr_core::profile::Profile;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "modmgr", about = "Mod manager for Frostbite games on Linux")]
@@ -25,9 +26,35 @@ enum Command {
     /// `ModData/Default/patch/` layer (replacing whatever mod layer - ours
     /// or Frosty's - was there before). Pass a profile with no mods to
     /// regenerate an all-placeholder layer (a clean uninstall).
+    ///
+    /// Skipped when the layer already holds exactly this mod set (same
+    /// files, same order, same game version) unless `--force` is given.
     Apply {
         /// Path to a profile TOML (see `modmgr_core::profile::Profile`).
         profile: PathBuf,
+        /// Re-install even if the layer looks up to date.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show what is installed in a game's mod layer and whether the game runs.
+    Status {
+        /// Game install folder (the one containing `Data/` and `Patch/`).
+        game: PathBuf,
+    },
+    /// Apply a profile (if needed) and launch its game through Steam with
+    /// `-dataPath ModData/Default`, so the game actually reads the layer.
+    Launch {
+        profile: PathBuf,
+        /// Launch the game without mods (plain Steam launch; the layer on
+        /// disk is left alone and ignored by the game).
+        #[arg(long)]
+        vanilla: bool,
+    },
+    /// Delete a game's whole mod layer (`ModData/Default`) — rollback to
+    /// vanilla on disk. Symlinked game files are not touched.
+    Reset {
+        /// Game install folder.
+        game: PathBuf,
     },
 }
 
@@ -62,7 +89,14 @@ fn main() -> anyhow::Result<()> {
         Command::Mod { action } => match action {
             ModAction::Inspect { path } => mod_inspect(&path),
         },
-        Command::Apply { profile } => apply_profile(&profile),
+        Command::Apply { profile, force } => apply_profile(&profile, force).map(|_| ()),
+        Command::Status { game } => status(&game),
+        Command::Launch { profile, vanilla } => launch(&profile, vanilla),
+        Command::Reset { game } => {
+            modmgr_core::applied::remove_layer(&game)?;
+            println!("Mod layer removed from {}", game.display());
+            Ok(())
+        }
     }
 }
 
@@ -137,51 +171,80 @@ fn mod_inspect(path: &PathBuf) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn apply_profile(profile_path: &PathBuf) -> anyhow::Result<()> {
-    let profile = modmgr_core::profile::Profile::load(profile_path)
-        .with_context(|| format!("failed to load profile {}", profile_path.display()))?;
+fn load_profile(profile_path: &Path) -> anyhow::Result<Profile> {
+    Profile::load(profile_path).with_context(|| format!("failed to load profile {}", profile_path.display()))
+}
 
-    let mut mods = Vec::new();
-    for entry in profile.active_mods_in_order() {
-        let manifest = modmgr_core::fbmod::parse(&entry.source)
-            .with_context(|| format!("failed to parse {}", entry.source.display()))?;
-        mods.push(modmgr_core::install::ModSource {
-            fbmod_path: entry.source.clone(),
-            name: manifest.name.unwrap_or_else(|| entry.id.clone()),
-            version: manifest.mod_version.unwrap_or_default(),
-            category: manifest.category.unwrap_or_default(),
-            link: String::new(),
-        });
-    }
-
+fn apply_profile(profile_path: &Path, force: bool) -> anyhow::Result<Profile> {
+    let profile = load_profile(profile_path)?;
     println!(
-        "Installing {} mod(s) into {}...",
-        mods.len(),
+        "Applying {} mod(s) into {}...",
+        profile.active_mods_in_order().len(),
         profile.game.path.display()
     );
-    let report = modmgr_core::install::install_mods(&profile.game.path, &mods)
-        .context("install_mods failed")?;
+    let outcome = modmgr_core::applied::apply_profile(&profile, profile_path, force, |p| {
+        use modmgr_core::install::InstallProgress as P;
+        match p {
+            P::ParsingMod { index, total, name } => eprintln!("  [{}/{total}] parsing {name}", index + 1),
+            P::LocatingAssets { assets } => eprintln!("  locating {assets} asset(s) in game data"),
+            P::WritingSuperbundle { index, total, name } => eprintln!("  [{}/{total}] writing {name}", index + 1),
+            P::WritingLayer => eprintln!("  writing layer files"),
+            P::LinkingGameFiles => eprintln!("  linking untouched game files"),
+        }
+    })?;
+    if outcome.skipped {
+        println!("Mod layer is already up to date (use --force to re-install).");
+    }
+    print_state(&outcome.state);
+    Ok(profile)
+}
 
+fn print_state(state: &modmgr_core::applied::AppliedState) {
+    println!("Profile: {} ({})", state.profile_name, state.profile_path.display());
+    println!("Mods ({}): {}", state.mods.len(), state.mods.join(", "));
     println!(
-        "Patched {} asset(s) across {} superbundle(s):",
-        report.assets_patched,
-        report.superbundles_patched.len()
+        "Patched {} asset(s) across {} superbundle(s)",
+        state.assets_patched,
+        state.superbundles_patched.len()
     );
-    for sb in &report.superbundles_patched {
-        println!("  {sb}");
-    }
-    println!("Wrote {} cas file(s):", report.cas_files_written.len());
-    for path in &report.cas_files_written {
-        println!("  {}", path.display());
-    }
-    if !report.content_unresolved.is_empty() {
+    if !state.content_unresolved.is_empty() {
         println!(
-            "Left {} asset(s) untouched (still vanilla) - not yet installable by this tool (new content the mod adds, or a mod-content match this engine couldn't resolve; see InstallReport::content_unresolved's docs):",
-            report.content_unresolved.len()
+            "Left {} asset(s) untouched (still vanilla) - new content the mod adds, or a mod-content match this engine couldn't resolve (see InstallReport::content_unresolved's docs):",
+            state.content_unresolved.len()
         );
-        for path in &report.content_unresolved {
+        for path in &state.content_unresolved {
             println!("  {path}");
         }
     }
+}
+
+fn status(game: &Path) -> anyhow::Result<()> {
+    use modmgr_core::applied::LayerStatus;
+    match modmgr_core::applied::layer_status(game) {
+        LayerStatus::None => println!("No mod layer installed."),
+        LayerStatus::Foreign => {
+            println!("A mod layer exists but wasn't written by modmgr (e.g. Frosty), or was changed since.")
+        }
+        LayerStatus::Ours(state) => print_state(&state),
+    }
+    let pids = modmgr_core::launch::running_game_processes(game);
+    if !pids.is_empty() {
+        println!("Game is running (pid {:?}).", pids);
+    }
+    Ok(())
+}
+
+fn launch(profile_path: &Path, vanilla: bool) -> anyhow::Result<()> {
+    let profile = if vanilla {
+        load_profile(profile_path)?
+    } else {
+        apply_profile(profile_path, false)?
+    };
+    modmgr_core::launch::launch_via_steam(&profile.game.id, !vanilla)?;
+    println!(
+        "Launching Steam app {}{}",
+        profile.game.id,
+        if vanilla { " (vanilla)" } else { " with -dataPath ModData/Default" }
+    );
     Ok(())
 }
