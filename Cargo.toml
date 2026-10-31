@@ -7,10 +7,25 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
+# The GUI runs `cargo tauri dev`/`cargo run` (the default `dev` profile,
+# opt-level 0) during normal use - not `--release`. `fbmod::
+# parse_patch_payload_bytes`'s directory-locating brute-force search and
+# `recover_orphan_blocks`'s byte-by-byte scan (see crates/core/src/
+# fbmod.rs) do real, non-trivial work over multi-megabyte `.fbmod` files;
+# at opt-level 0 a large community pack (e.g. a 96MB file) can take
+# several minutes to parse, which reads as the app hanging when
+# `apply_and_launch` blocks on it with no progress indicator. Raising
+# just the optimization level (keeping debug-assertions/overflow-checks
+# on, so panics/bugs are still caught) brings this down to a few seconds
+# without needing a full `--release` build for everyday dev use.
+[profile.dev]
+opt-level = 2
+
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 thiserror = "1"
 anyhow = "1"
+sha1 = "0.10"
 clap = { version = "4", features = ["derive"] }

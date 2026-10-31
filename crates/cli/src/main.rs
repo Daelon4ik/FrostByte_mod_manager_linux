@@ -21,6 +21,14 @@ enum Command {
         #[command(subcommand)]
         action: ModAction,
     },
+    /// Install every enabled mod in a profile into its game's
+    /// `ModData/Default/patch/` layer (replacing whatever mod layer - ours
+    /// or Frosty's - was there before). Pass a profile with no mods to
+    /// regenerate an all-placeholder layer (a clean uninstall).
+    Apply {
+        /// Path to a profile TOML (see `modmgr_core::profile::Profile`).
+        profile: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -54,6 +62,7 @@ fn main() -> anyhow::Result<()> {
         Command::Mod { action } => match action {
             ModAction::Inspect { path } => mod_inspect(&path),
         },
+        Command::Apply { profile } => apply_profile(&profile),
     }
 }
 
@@ -124,6 +133,55 @@ fn mod_inspect(path: &PathBuf) -> anyhow::Result<()> {
     println!("asset paths ({}):", manifest.asset_paths.len());
     for p in &manifest.asset_paths {
         println!("  {p}");
+    }
+    Ok(())
+}
+
+fn apply_profile(profile_path: &PathBuf) -> anyhow::Result<()> {
+    let profile = modmgr_core::profile::Profile::load(profile_path)
+        .with_context(|| format!("failed to load profile {}", profile_path.display()))?;
+
+    let mut mods = Vec::new();
+    for entry in profile.active_mods_in_order() {
+        let manifest = modmgr_core::fbmod::parse(&entry.source)
+            .with_context(|| format!("failed to parse {}", entry.source.display()))?;
+        mods.push(modmgr_core::install::ModSource {
+            fbmod_path: entry.source.clone(),
+            name: manifest.name.unwrap_or_else(|| entry.id.clone()),
+            version: manifest.mod_version.unwrap_or_default(),
+            category: manifest.category.unwrap_or_default(),
+            link: String::new(),
+        });
+    }
+
+    println!(
+        "Installing {} mod(s) into {}...",
+        mods.len(),
+        profile.game.path.display()
+    );
+    let report = modmgr_core::install::install_mods(&profile.game.path, &mods)
+        .context("install_mods failed")?;
+
+    println!(
+        "Patched {} asset(s) across {} superbundle(s):",
+        report.assets_patched,
+        report.superbundles_patched.len()
+    );
+    for sb in &report.superbundles_patched {
+        println!("  {sb}");
+    }
+    println!("Wrote {} cas file(s):", report.cas_files_written.len());
+    for path in &report.cas_files_written {
+        println!("  {}", path.display());
+    }
+    if !report.content_unresolved.is_empty() {
+        println!(
+            "Left {} asset(s) untouched (still vanilla) - not yet installable by this tool (new content the mod adds, or a mod-content match this engine couldn't resolve; see InstallReport::content_unresolved's docs):",
+            report.content_unresolved.len()
+        );
+        for path in &report.content_unresolved {
+            println!("  {path}");
+        }
     }
     Ok(())
 }
