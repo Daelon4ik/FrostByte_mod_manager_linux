@@ -680,8 +680,21 @@ override `cryptbase=native,builtin` для `NeedForSpeedHeat.exe` слой UNITE
 возвращается понятная ошибка. Проверено e2e: `modmgr launch` на профиле
 UNITE сам выставил override, игра работает и читает мод-слой.
 
-Открыто: `CryptBase.dll` мы не поставляем (это файл Frosty) — если его
-нет, лаунчер говорит, откуда его взять.
+~~Открыто: `CryptBase.dll` мы не поставляем (это файл Frosty).~~
+
+**Обновление 2026-12-14: свой `CryptBase.dll`, Frosty не нужен.**
+`crates/core/cryptbase/cryptbase.c` — наш прокси (≈5 КБ, импортирует
+только kernel32): пересылает 11 экспортов `SystemFunction*` в настоящий
+`System32\cryptbase.dll` и патчит начало `BCryptVerifySignature` в
+`bcrypt.dll` на `xor eax,eax; ret`. Собирается `build.rs` через mingw-w64
+и встраивается в бинарник; `ensure_signature_bypass` кладёт его в папку
+игры, если там пусто или лежит старая версия нашего (метка
+`modmgr-cryptbase-vN`). Чужой `CryptBase.dll` (Frosty) не трогаем.
+Проверено под Wine тестовой программой: без DLL неверная RSA-подпись →
+`0xC000A000`, с ней → `0`, `SystemFunction036` работает.
+- [x] e2e: NFS Heat с профилем из 12 модов (UNITE и др.) на нашем DLL —
+      Frosty-версия убрана из папки игры, `modmgr launch` сам положил наш
+      `CryptBase.dll`, игра загрузилась и ездит с модами (2026-12-14).
 
 ## Фаза 3 — Расширение охвата
 

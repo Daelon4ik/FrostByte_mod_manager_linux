@@ -89,8 +89,9 @@ fn read_file(path: &Path) -> Result<Vec<u8>, InstallError> {
 /// stale one.
 ///
 /// Blank doesn't verify either: the game quits ~9s into startup on a
-/// zeroed block too, unless Frosty's `CryptBase.dll` bypass is loaded —
-/// which under Proton takes a DLL override, see [`crate::proton`].
+/// zeroed block too, unless a `CryptBase.dll` bypass is loaded — ours or
+/// Frosty's; [`crate::proton`] installs ours and the DLL override Proton
+/// needs to load it.
 fn zero_toc_signature_block(toc: &mut [u8]) {
     for b in &mut toc[8..superbundle::TOC_HEADER_SIZE] {
         *b = 0;

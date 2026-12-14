@@ -118,9 +118,10 @@ Frosty 1.0.6.2) схема гораздо проще:
 >
 > **И ещё (2026-11-01):** «DLL не нужны» верно только для *нашего* кода.
 > Игра проверяет подпись каждого `.toc`, а слой её нести не может; обходит
-> это `CryptBase.dll` от Frosty в папке игры, и под Proton он грузится
-> лишь с override `cryptbase=native,builtin` — его ставит
-> `modmgr_core::proton` (см. ROADMAP, обновление 2026-11-01).
+> это `CryptBase.dll` в папке игры (свой, `crates/core/cryptbase/`, или
+> от Frosty), и под Proton он грузится лишь с override
+> `cryptbase=native,builtin` — DLL и override ставит `modmgr_core::proton`
+> (см. ROADMAP, обновления 2026-11-01 и 2026-12-14).
 
 **Вывод: DLL-инъекция, shim.exe и OverlayFS не нужны вообще.**
 Наш install-engine должен уметь:

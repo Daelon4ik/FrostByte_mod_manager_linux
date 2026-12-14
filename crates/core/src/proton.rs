@@ -16,9 +16,14 @@
 //! `-dataPath` the game dies on our layer — even an empty one — but loads
 //! the same layer once `cryptbase` is overridden to `native,builtin`.
 //!
-//! [`ensure_signature_bypass`] sets that override per executable in the
-//! game's Proton prefix registry (`user.reg`), so it applies to this game
-//! only and doesn't depend on Steam launch options.
+//! We don't depend on Frosty: `cryptbase/cryptbase.c` is our own proxy DLL
+//! with the same effect (forwards cryptbase's exports to the real DLL and
+//! makes `BCryptVerifySignature` always succeed), built by `build.rs` and
+//! embedded here. [`ensure_signature_bypass`] puts it next to the game
+//! executable — keeping a foreign `CryptBase.dll` (Frosty's works too) —
+//! and sets the override per executable in the game's Proton prefix
+//! registry (`user.reg`), so it applies to this game only and doesn't
+//! depend on Steam launch options.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,16 +31,18 @@ use std::path::{Path, PathBuf};
 /// The bypass DLL that has to sit next to the game's executable.
 pub const SIGNATURE_BYPASS_DLL: &str = "CryptBase.dll";
 
+/// Our bypass DLL, built from `cryptbase/cryptbase.c` by `build.rs`.
+pub const BUNDLED_BYPASS_DLL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/CryptBase.dll"));
+
+/// Marker compiled into every version of our DLL (`modmgr-cryptbase-v1`, ...),
+/// which tells it from someone else's.
+const BUNDLED_MARKER: &[u8] = b"modmgr-cryptbase-v";
+
 /// The Wine DLL name the override is set for.
 const OVERRIDE_DLL: &str = "cryptbase";
 
 #[derive(Debug, thiserror::Error)]
 pub enum BypassError {
-    #[error(
-        "в папке игры нет {SIGNATURE_BYPASS_DLL} — без него игра отвергает изменённые файлы и закрывается. \
-         Положите туда CryptBase.dll из Frosty Mod Manager (ThirdParty/CryptBase.dll)"
-    )]
-    MissingDll,
     #[error(
         "Proton-префикс игры ещё не создан ({0}) — запустите игру один раз без модов"
     )]
@@ -55,12 +62,36 @@ pub enum BypassError {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BypassOutcome {
-    /// The override was already in place.
-    AlreadySet,
-    /// The override was just written.
-    Added,
+/// What [`ensure_signature_bypass`] had to change; all `false` when the
+/// bypass was already in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BypassOutcome {
+    /// Our `CryptBase.dll` was written into the game folder (it was missing
+    /// or an older version of ours).
+    pub dll_installed: bool,
+    /// The `cryptbase` override was written into the prefix.
+    pub override_added: bool,
+}
+
+/// Puts our DLL at `path` unless it is already there or the file there is
+/// someone else's bypass DLL. Returns whether it wrote the file.
+fn install_bypass_dll(path: &Path) -> Result<bool, BypassError> {
+    let io = |source| BypassError::Io { path: path.to_path_buf(), source };
+    match fs::read(path) {
+        Ok(existing) if existing == BUNDLED_BYPASS_DLL => return Ok(false),
+        Ok(existing) if !contains(&existing, BUNDLED_MARKER) => return Ok(false),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io(e)),
+    }
+    let tmp = path.with_extension("dll.modmgr-tmp");
+    fs::write(&tmp, BUNDLED_BYPASS_DLL).map_err(io)?;
+    fs::rename(&tmp, path).map_err(io)?;
+    Ok(true)
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 /// The Proton prefix Steam keeps for `app_id`:
@@ -71,15 +102,14 @@ pub fn compat_prefix(game_root: &Path, app_id: &str) -> Option<PathBuf> {
     Some(steamapps.join("compatdata").join(app_id).join("pfx"))
 }
 
-/// Makes sure a modded launch of `app_id` will load Frosty's
-/// `CryptBase.dll` (see the module docs). Idempotent; only touches
-/// `user.reg` when the override is missing.
+/// Makes sure a modded launch of `app_id` will load a `CryptBase.dll`
+/// bypass (see the module docs). Idempotent: writes the DLL only when it is
+/// missing or an outdated copy of ours, and `user.reg` only when the
+/// override is missing.
 pub fn ensure_signature_bypass(game_root: &Path, app_id: &str) -> Result<BypassOutcome, BypassError> {
     let exe = crate::frostbite_games::main_executable(app_id)
         .ok_or_else(|| BypassError::UnknownGame(app_id.to_string()))?;
-    if !game_root.join(SIGNATURE_BYPASS_DLL).is_file() {
-        return Err(BypassError::MissingDll);
-    }
+    let dll_installed = install_bypass_dll(&game_root.join(SIGNATURE_BYPASS_DLL))?;
     let prefix = compat_prefix(game_root, app_id).ok_or_else(|| BypassError::NoPrefix(game_root.to_path_buf()))?;
     let user_reg = prefix.join("user.reg");
     if !user_reg.is_file() {
@@ -91,7 +121,7 @@ pub fn ensure_signature_bypass(game_root: &Path, app_id: &str) -> Result<BypassO
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let Some(updated) = with_native_dll_override(&current, exe, OVERRIDE_DLL, now) else {
-        return Ok(BypassOutcome::AlreadySet);
+        return Ok(BypassOutcome { dll_installed, override_added: false });
     };
     // A running wineserver holds the registry in memory and writes it back
     // over `user.reg` later, which would silently drop the edit.
@@ -101,7 +131,7 @@ pub fn ensure_signature_bypass(game_root: &Path, app_id: &str) -> Result<BypassO
     let tmp = user_reg.with_extension("reg.modmgr-tmp");
     fs::write(&tmp, updated).map_err(io)?;
     fs::rename(&tmp, &user_reg).map_err(io)?;
-    Ok(BypassOutcome::Added)
+    Ok(BypassOutcome { dll_installed, override_added: true })
 }
 
 /// Whether any process runs with `WINEPREFIX` set to `prefix` — Proton
@@ -219,6 +249,15 @@ mod tests {
     }
 
     #[test]
+    fn bundled_dll_is_a_marked_pe_with_cryptbase_exports() {
+        assert_eq!(&BUNDLED_BYPASS_DLL[..2], b"MZ");
+        assert!(contains(BUNDLED_BYPASS_DLL, b"modmgr-cryptbase-v1"));
+        for n in ["001", "002", "003", "004", "005", "028", "029", "034", "036", "040", "041"] {
+            assert!(contains(BUNDLED_BYPASS_DLL, format!("SystemFunction{n}").as_bytes()), "{n}");
+        }
+    }
+
+    #[test]
     fn compat_prefix_is_beside_common() {
         let root = Path::new("/lib/steamapps/common/Need for Speed Heat");
         assert_eq!(
@@ -235,15 +274,27 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&prefix).unwrap();
 
-        assert!(matches!(ensure_signature_bypass(&root, "1222680"), Err(BypassError::MissingDll)));
-        fs::write(root.join(SIGNATURE_BYPASS_DLL), b"MZ").unwrap();
+        let dll = root.join(SIGNATURE_BYPASS_DLL);
+
+        // The DLL goes in even before the prefix exists.
         assert!(matches!(ensure_signature_bypass(&root, "1222680"), Err(BypassError::NoPrefix(_))));
+        assert_eq!(fs::read(&dll).unwrap(), BUNDLED_BYPASS_DLL);
         fs::write(prefix.join("user.reg"), REG).unwrap();
 
-        assert_eq!(ensure_signature_bypass(&root, "1222680").unwrap(), BypassOutcome::Added);
+        let set = BypassOutcome { dll_installed: false, override_added: true };
+        assert_eq!(ensure_signature_bypass(&root, "1222680").unwrap(), set);
         let reg = fs::read_to_string(prefix.join("user.reg")).unwrap();
         assert!(reg.contains("\\\\NeedForSpeedHeat.exe\\\\DllOverrides]"));
-        assert_eq!(ensure_signature_bypass(&root, "1222680").unwrap(), BypassOutcome::AlreadySet);
+        assert_eq!(ensure_signature_bypass(&root, "1222680").unwrap(), BypassOutcome::default());
+
+        // An older version of ours is replaced...
+        fs::write(&dll, b"MZ...modmgr-cryptbase-v0...").unwrap();
+        assert!(ensure_signature_bypass(&root, "1222680").unwrap().dll_installed);
+        assert_eq!(fs::read(&dll).unwrap(), BUNDLED_BYPASS_DLL);
+        // ...someone else's (e.g. Frosty's) is kept.
+        fs::write(&dll, b"MZ frosty").unwrap();
+        assert!(!ensure_signature_bypass(&root, "1222680").unwrap().dll_installed);
+        assert_eq!(fs::read(&dll).unwrap(), b"MZ frosty");
         assert!(matches!(ensure_signature_bypass(&root, "570"), Err(BypassError::UnknownGame(_))));
     }
 }

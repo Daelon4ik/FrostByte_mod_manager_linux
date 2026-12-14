@@ -53,6 +53,10 @@ FrostyModManager — де-факто стандарт для моддинга Fr
 
 ### Запуск
 
+Для сборки нужен кросс-компилятор mingw-w64 (из него собирается
+встроенный `CryptBase.dll`): Arch — `mingw-w64-gcc`, Debian/Ubuntu —
+`gcc-mingw-w64-x86-64`. Во время работы ничего стороннего не нужно.
+
 CLI/core:
 ```sh
 cd ea_mod_manager

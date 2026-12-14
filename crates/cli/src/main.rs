@@ -242,9 +242,11 @@ fn launch(profile_path: &Path, vanilla: bool) -> anyhow::Result<()> {
     };
     if !vanilla {
         let game = profile.game.path.as_path();
-        if modmgr_core::proton::ensure_signature_bypass(game, &profile.game.id)?
-            == modmgr_core::proton::BypassOutcome::Added
-        {
+        let bypass = modmgr_core::proton::ensure_signature_bypass(game, &profile.game.id)?;
+        if bypass.dll_installed {
+            println!("Installed CryptBase.dll (signature bypass) into the game folder");
+        }
+        if bypass.override_added {
             println!("Enabled the CryptBase.dll override in the game's Proton prefix");
         }
     }
