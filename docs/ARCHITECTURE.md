@@ -231,6 +231,14 @@ drag-n-drop для порядка загрузки (важно для конфл
 Frostbite-моды чувствительны к порядку патчинга одних и тех же ассетов),
 кнопки install/uninstall/apply, выбор игры и её пути.
 
+Сейчас это один экран-лаунчер (дизайн:
+[2026-12-14-launcher-redesign-design.md](superpowers/specs/2026-12-14-launcher-redesign-design.md)).
+Решения, которые можно проверить без окна, вынесены в чистые TS-модули
+`gui/src/lib/launcher.ts` и `prefs.ts` с тестами на vitest (`npm test`).
+Картинки игр GUI читает через команду `game_art` (`steam::find_game_art`)
+из кэша Steam. Asset protocol Tauri открыт только для каталога
+`appcache/librarycache`. Контент EA в репозиторий и бандл не попадает.
+
 ## Обработка конфликтов модов
 
 Frostbite-игры используют слоистую систему патчинга ассетов (base game +

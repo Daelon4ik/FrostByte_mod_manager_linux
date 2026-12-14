@@ -112,8 +112,3 @@ export interface ApplyProgress {
   total: number;
   detail: string | null;
 }
-
-export type Route =
-  | { screen: "home" }
-  | { screen: "game"; game: GameInfo }
-  | { screen: "profile"; game: GameInfo; profile: ProfileSummary };
