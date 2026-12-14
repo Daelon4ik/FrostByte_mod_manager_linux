@@ -6,6 +6,8 @@
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { ask } from "@tauri-apps/plugin-dialog";
   import CoverStrip from "./CoverStrip.svelte";
+  import MoreMenu from "./MoreMenu.svelte";
+  import ProfilePicker from "./ProfilePicker.svelte";
   import SidePanel from "./SidePanel.svelte";
   import { blockReason, layerBadge, playMode, profileSummary } from "./launcher";
   import { pickSaved } from "./prefs";
@@ -50,6 +52,8 @@
   let error: string | null = null;
   /** Result of the last apply on this screen (for the unresolved list). */
   let lastApplied: AppliedState | null = null;
+  /** The «new profile» form is open (from the picker or the ⋯ menu). */
+  let creatingProfile = false;
 
   const poller = statusPoller(
     game.install_dir,
@@ -172,6 +176,74 @@
     }
   }
 
+  /** Runs a one-off action with the screen locked; errors land in `error`. */
+  async function run(action: () => Promise<void>) {
+    busy = true;
+    error = null;
+    message = null;
+    try {
+      await action();
+    } catch (e) {
+      error = errText(e);
+    } finally {
+      busy = false;
+      poller.refresh();
+    }
+  }
+
+  async function createProfile(name: string) {
+    error = null;
+    try {
+      const created = await invoke<ProfileSummary>("create_profile", {
+        gameId: game.app_id,
+        gamePath: game.install_dir,
+        name,
+      });
+      await refreshProfiles(created.path);
+    } catch (e) {
+      error = errText(e);
+      throw e; // keep the form open with the typed name
+    }
+  }
+
+  async function deleteProfile() {
+    if (!profile) return;
+    const doomed = profile;
+    const ok = await ask(`Удалить профиль «${doomed.name}»? Сами файлы .fbmod не удаляются.`, {
+      title: "Удалить профиль",
+      kind: "warning",
+      okLabel: "Удалить",
+      cancelLabel: "Отмена",
+    });
+    if (!ok) return;
+    await run(async () => {
+      await invoke("delete_profile", { path: doomed.path });
+      profile = null;
+      view = null;
+      await refreshProfiles();
+    });
+  }
+
+  async function removeLayer() {
+    const ok = await ask(
+      "Удалить папку ModData/Default? Игра вернётся к ванильному состоянию. " +
+        "Это удалит и мод-слой, собранный другим инструментом (например, Frosty).",
+      { title: "Удалить мод-слой", kind: "warning", okLabel: "Удалить", cancelLabel: "Отмена" },
+    );
+    if (!ok) return;
+    await run(async () => {
+      await invoke("remove_mod_layer", { gamePath: game.install_dir });
+      message = "Мод-слой удалён.";
+    });
+  }
+
+  async function playVanilla() {
+    if (running || locked) return;
+    message = null;
+    error = null;
+    await launch(false);
+  }
+
   async function play() {
     if (reason || locked) return;
     message = null;
@@ -210,7 +282,32 @@
     }}
   >
     <svelte:fragment slot="profile">
-      {#if profile}<span class="muted">Профиль: {profile.name}</span>{/if}
+      <ProfilePicker
+        {profiles}
+        current={profile}
+        disabled={locked}
+        bind:creating={creatingProfile}
+        onSelect={(p) => {
+          message = null;
+          error = null;
+          lastApplied = null;
+          selectProfile(p);
+        }}
+        onCreate={createProfile}
+      />
+    </svelte:fragment>
+    <svelte:fragment slot="more">
+      <MoreMenu
+        {supported}
+        hasProfile={!!profile}
+        layerPresent={status?.layer_present ?? false}
+        disabled={locked || running}
+        onPlayVanilla={playVanilla}
+        onReapply={() => void apply(true)}
+        onNewProfile={() => (creatingProfile = true)}
+        onDeleteProfile={deleteProfile}
+        onRemoveLayer={removeLayer}
+      />
     </svelte:fragment>
   </SidePanel>
 
