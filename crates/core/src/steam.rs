@@ -61,9 +61,10 @@ pub fn library_cache_dir(steam_root: &Path) -> PathBuf {
     steam_root.join("appcache/librarycache")
 }
 
-/// Looks up `app_id`'s artwork in Steam's library cache. Newer Steam keeps
-/// it in `<cache>/<app_id>/<name>`, older builds flat as
-/// `<cache>/<app_id>_<name>`; the per-app file wins. Anything but a plain
+/// Looks up `app_id`'s artwork in Steam's library cache. Steam has used
+/// three layouts, tried in this order: `<cache>/<app_id>/<name>`, flat
+/// `<cache>/<app_id>_<name>`, and `<cache>/<app_id>/<hash>/<name>` (newest
+/// file wins when several hash folders have it). Anything but a plain
 /// numeric AppID finds nothing, so the id can't steer the lookup out of
 /// the cache directory.
 pub fn find_game_art(steam_root: &Path, app_id: &str) -> GameArt {
@@ -71,10 +72,22 @@ pub fn find_game_art(steam_root: &Path, app_id: &str) -> GameArt {
         return GameArt::default();
     }
     let cache = library_cache_dir(steam_root);
+    let app_dir = cache.join(app_id);
+    let subdirs: Vec<PathBuf> = fs::read_dir(&app_dir)
+        .map(|entries| entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
+        .unwrap_or_default();
     let find = |name: &str| {
-        [cache.join(app_id).join(name), cache.join(format!("{app_id}_{name}"))]
+        [app_dir.join(name), cache.join(format!("{app_id}_{name}"))]
             .into_iter()
             .find(|p| p.is_file())
+            .or_else(|| {
+                subdirs
+                    .iter()
+                    .map(|d| d.join(name))
+                    .filter_map(|p| Some((fs::metadata(&p).ok().filter(|m| m.is_file())?.modified().ok()?, p)))
+                    .max_by_key(|(modified, _)| *modified)
+                    .map(|(_, p)| p)
+            })
     };
     GameArt {
         cover: find("library_600x900.jpg"),
@@ -417,5 +430,31 @@ mod tests {
         for id in ["", "../librarycache", "12a", "1/2"] {
             assert_eq!(find_game_art(dir.path(), id), GameArt::default(), "id {id:?}");
         }
+    }
+
+    #[test]
+    fn finds_art_in_hashed_subfolders_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = library_cache_dir(dir.path());
+        let old = cache.join("1517290/aaaa/library_hero.jpg");
+        let new = cache.join("1517290/bbbb/library_hero.jpg");
+        touch(&old);
+        touch(&new);
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::options().write(true).open(&old).unwrap().set_modified(past).unwrap();
+        touch(&cache.join("1517290/cccc/library_600x900.jpg"));
+        let art = find_game_art(dir.path(), "1517290");
+        assert_eq!(art.hero, Some(new));
+        assert_eq!(art.cover, Some(cache.join("1517290/cccc/library_600x900.jpg")));
+        assert_eq!(art.logo, None);
+    }
+
+    #[test]
+    fn direct_file_wins_over_hashed_subfolder() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = library_cache_dir(dir.path());
+        touch(&cache.join("1222680/library_hero.jpg"));
+        touch(&cache.join("1222680/ffff/library_hero.jpg"));
+        assert_eq!(find_game_art(dir.path(), "1222680").hero, Some(cache.join("1222680/library_hero.jpg")));
     }
 }
