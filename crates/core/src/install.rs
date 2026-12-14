@@ -46,9 +46,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::dbobject::{DbObjectError, Layout};
-use crate::fbmod::{self, FbModError, PatchedAsset};
-use crate::superbundle::{self, BinaryBundle, BundleLoadFlag, PatchTarget, SuperbundleError};
+use crate::dbobject::{DbObjectError, InstallChunk, Layout};
+use crate::fbmod::{self, AssetKind, FbModError, PatchedAsset};
+use crate::superbundle::{
+    self, AssetKey, BinaryBundle, BundleLoadFlag, ChunkGuid, PatchTarget, SuperbundleError, TargetExtra, TocChunk,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum InstallError {
@@ -85,6 +87,10 @@ fn read_file(path: &Path) -> Result<Vec<u8>, InstallError> {
 /// comparison in `docs/FILE_FORMATS.md`); this engine used to do it only
 /// for `layout.toc`, which is why every superbundle it patched carried a
 /// stale one.
+///
+/// Blank doesn't verify either: the game quits ~9s into startup on a
+/// zeroed block too, unless Frosty's `CryptBase.dll` bypass is loaded —
+/// which under Proton takes a DLL override, see [`crate::proton`].
 fn zero_toc_signature_block(toc: &mut [u8]) {
     for b in &mut toc[8..superbundle::TOC_HEADER_SIZE] {
         *b = 0;
@@ -166,17 +172,58 @@ fn load_layout(game_root: &Path) -> Result<(Layout, Vec<u8>, Base), InstallError
     Ok((layout, data, base))
 }
 
-/// Where an asset was found: which superbundle/bundle currently holds it,
-/// so we know which `.sb` to patch and which install chunk it belongs to.
-/// `bundle_index` is this bundle's position in `superbundle::parse_toc`'s
-/// returned `Vec` (needed to repoint its `.toc` table entry after
-/// `rebuild_patched` relocates it — see [`superbundle::patch_bundle_table_entry`]).
-/// `asset_index` is this asset's position in the bundle's own
-/// `ebx_and_res_names()` order — confirmed against Frosty's real output
-/// that this (not alphabetical-by-path, which is what a first attempt
-/// used) is the order it writes patched assets into a fresh `cas_NN.cas`.
+/// One place in the game's tables an asset is listed: a bundle entry (ebx,
+/// res or chunk table), or an entry of a superbundle `.toc`'s own chunk
+/// table. An asset is usually listed in one place, but chunks often sit in
+/// a `.toc` *and* several bundles, and every one of them has to point at
+/// the new content - the game reads whichever it loads first, and a
+/// texture header pointing at new pixels while another bundle still points
+/// at old ones is the kind of mismatch that ends a startup early.
 #[derive(Debug, Clone)]
-struct AssetLocation {
+enum AssetLocation {
+    Bundle(BundleLocation),
+    TocChunk(TocChunkLocation),
+}
+
+impl AssetLocation {
+    fn superbundle(&self) -> &str {
+        match self {
+            AssetLocation::Bundle(b) => &b.superbundle,
+            AssetLocation::TocChunk(t) => &t.superbundle,
+        }
+    }
+
+    /// The install chunk (catalog) whose cas this occurrence's new content
+    /// goes into: the superbundle's, for a bundle entry; the entry's own
+    /// catalog for a `.toc` chunk - `chunksN` superbundles belong to no
+    /// install chunk in `layout.toc`, their entries name one each.
+    fn install_chunk<'l>(&self, layout: &'l Layout) -> Result<(u32, &'l InstallChunk), InstallError> {
+        match self {
+            AssetLocation::Bundle(b) => layout
+                .install_chunk_for_superbundle(&b.superbundle)
+                .ok_or_else(|| InstallError::NoInstallChunkForSuperbundle(b.superbundle.clone())),
+            AssetLocation::TocChunk(t) => {
+                let index = t.entry.catalog as u32;
+                layout
+                    .install_chunks
+                    .get(index as usize)
+                    .map(|chunk| (index, chunk))
+                    .ok_or(InstallError::InstallChunkIndexOutOfRange(index))
+            }
+        }
+    }
+}
+
+/// Where a bundle entry was found. `bundle_index` is the bundle's position
+/// in `superbundle::parse_toc`'s result for `base` (needed to repoint its
+/// `.toc` table entry after `rebuild_patched` relocates it - see
+/// [`superbundle::patch_bundle_table_entry`]). `asset_index` is the
+/// entry's position in [`BinaryBundle::keys`] order - confirmed against
+/// Frosty's real output that this (not alphabetical-by-path, which is what
+/// a first attempt used) is the order it writes patched assets into a
+/// fresh `cas_NN.cas`.
+#[derive(Debug, Clone)]
+struct BundleLocation {
     superbundle: String,
     base: Base,
     /// Needed when `base` isn't the superbundle's write base: the bundle
@@ -188,16 +235,23 @@ struct AssetLocation {
     asset_index: usize,
 }
 
-/// Scans superbundles for the bundle currently holding each of `wanted`.
-/// Stops early once every asset is found. Assets never found anywhere
-/// (e.g. a mod adding wholly new content this game install doesn't have,
-/// rather than replacing something existing) are simply absent from the
-/// returned map instead of failing the whole call - see
-/// [`install_mods`], which reports them back via
+/// Where a `.toc` chunk-table entry was found: `data_index` is its
+/// position in [`superbundle::parse_toc_chunks`]'s result for `base`.
+#[derive(Debug, Clone)]
+struct TocChunkLocation {
+    superbundle: String,
+    base: Base,
+    data_index: usize,
+    entry: TocChunk,
+}
+
+/// Finds every place each of `wanted` is listed (see [`AssetLocation`]).
+/// Assets never found anywhere (e.g. a mod adding wholly new content this
+/// game install doesn't have, rather than replacing something existing)
+/// are simply absent from the returned map instead of failing the whole
+/// call - see [`install_mods`], which reports them back via
 /// [`InstallReport::content_unresolved`] and still installs everything
-/// else. A mod set touching hundreds of legitimately-patchable assets
-/// plus a handful of new ones shouldn't have the entire install blocked
-/// by the few it can't do yet.
+/// else.
 ///
 /// For each superbundle, `Patch/{name}.toc`'s bundle table is merged with
 /// `Data/{name}.toc`'s (Patch entries winning on name collision) exactly
@@ -207,62 +261,54 @@ struct AssetLocation {
 /// 2026-09-13 update). Without this, a bundle present only in `Data`
 /// (never copied into the smaller Patch overlay - confirmed on this real
 /// game install for `Win32/levels/mainlevel`'s baked-lighting/garage
-/// bundles) was wrongly reported as not existing in the game at all, just
-/// because *some other* bundle of the same superbundle happens to be
-/// patched. If Patch exists but isn't `HasBaseBundles` (or fails to
-/// parse), it's used alone, matching the pre-merge behavior.
+/// bundles) was wrongly reported as not existing in the game at all. The
+/// `.toc` chunk tables merge the same way under `HasBaseChunks` (Patch
+/// `chunksN.toc` overlay Data's), keyed by chunk id.
 ///
-/// A bundle found only in `Data` while the superbundle writes through
-/// `Patch` (see [`write_base_for`]) has no table entry in the `.toc` that
+/// A bundle or chunk found only in `Data` while the superbundle writes
+/// through `Patch` (see [`write_base_for`]) has no entry in the `.toc` that
 /// gets written, so [`install_mods`] adds one (see
-/// [`superbundle::rebuild_toc`]) - but that's the more expensive path, and
-/// an asset sitting in several bundles of one superbundle can often be
-/// patched through a bundle the write base already has. So the scan
-/// prefers the write base's own bundles; see the scan-order comment in the
-/// body, which is also what makes the result deterministic.
+/// [`superbundle::rebuild_toc`], [`superbundle::rebuild_toc_chunks`]).
+///
+/// Each list comes out in a fixed order (write-base bundles first, then
+/// by bundle index, then the `.toc` chunk table), which is what keeps
+/// repeated installs of the same mod set byte-identical.
 fn locate_assets(
     game_root: &Path,
     layout: &Layout,
-    wanted: &HashSet<&str>,
-) -> Result<HashMap<String, AssetLocation>, InstallError> {
-    let mut remaining: HashSet<&str> = wanted.clone();
-    let mut located = HashMap::new();
+    wanted: &HashSet<AssetKey>,
+) -> Result<HashMap<AssetKey, Vec<AssetLocation>>, InstallError> {
+    let mut located: HashMap<AssetKey, Vec<AssetLocation>> = HashMap::new();
+    let wanted_chunks: HashSet<ChunkGuid> = wanted
+        .iter()
+        .filter_map(|k| match k {
+            AssetKey::Chunk(g) => Some(*g),
+            _ => None,
+        })
+        .collect();
 
     for superbundle_name in &layout.superbundles {
-        if remaining.is_empty() {
-            break;
-        }
-
         let data_toc_path = superbundle_toc_path(game_root, Base::Data, superbundle_name);
         let patch_toc_path = superbundle_toc_path(game_root, Base::Patch, superbundle_name);
-        let data_exists = data_toc_path.exists();
-        let patch_exists = patch_toc_path.exists();
-        if !data_exists && !patch_exists {
+        let data_toc = if data_toc_path.exists() { Some(read_file(&data_toc_path)?) } else { None };
+        let patch_toc = if patch_toc_path.exists() { Some(read_file(&patch_toc_path)?) } else { None };
+        if data_toc.is_none() && patch_toc.is_none() {
             continue;
         }
+        let write_base = write_base_for(game_root, superbundle_name);
 
-        let data_bundles = if data_exists {
-            let toc_data = read_file(&data_toc_path)?;
-            superbundle::parse_toc(&toc_data).ok()
-        } else {
-            None
-        };
-        let patch_toc_data = if patch_exists { Some(read_file(&patch_toc_path)?) } else { None };
-        let patch_bundles = patch_toc_data.as_ref().and_then(|d| superbundle::parse_toc(d).ok());
-
-        let merge_with_data = data_bundles.is_some()
-            && patch_toc_data
-                .as_ref()
-                .map(|d| superbundle::has_base_bundles(d).unwrap_or(false))
-                .unwrap_or(false);
+        // --- bundles ---
+        let data_bundles = data_toc.as_ref().and_then(|d| superbundle::parse_toc(d).ok());
+        let patch_bundles = patch_toc.as_ref().and_then(|d| superbundle::parse_toc(d).ok());
+        let merge_bundles = data_bundles.is_some()
+            && patch_toc.as_ref().is_some_and(|d| superbundle::has_base_bundles(d).unwrap_or(false));
 
         // Which (base, index-within-that-base's-own-toc-table) wins per
         // bundle name - `bundle_index` must stay relative to a single
         // base's own `parse_toc` result, since that's what
-        // `patch_bundle_table_entry` (called later, per base) indexes
-        // into.
+        // `patch_bundle_table_entry` (called later, per base) indexes into.
         let mut effective: HashMap<&str, (Base, usize)> = HashMap::new();
-        if patch_bundles.is_none() || merge_with_data {
+        if patch_bundles.is_none() || merge_bundles {
             if let Some(bundles) = &data_bundles {
                 for (i, e) in bundles.iter().enumerate() {
                     effective.insert(e.name.as_str(), (Base::Data, i));
@@ -274,37 +320,11 @@ fn locate_assets(
                 effective.insert(e.name.as_str(), (Base::Patch, i));
             }
         }
-        if effective.is_empty() {
-            continue;
-        }
-
-        // Scan order matters, twice over. An asset can sit in *several*
-        // bundles of one superbundle under different names (so the
-        // name-keyed `effective` merge above can't collapse them) - e.g.
-        // `ui/map/logic/cantriggermaptransition` is in both
-        // `Win32/levels/gamelogic/map` (Data *and* Patch) and
-        // `Win32/levels/gamelogic/teleportation` (Data only). Whichever
-        // bundle is visited first wins, so:
-        //  - iterating `effective`'s `HashMap` values directly made that
-        //    "first" differ run to run, which is why repeated `apply` runs
-        //    of the same profile reported different `content_unresolved`
-        //    counts (observed flapping between 18 and 19 on the user's
-        //    real profile);
-        //  - and when the random winner happened to be a `Data`-only
-        //    bundle, the base-mismatch filter in [`install_mods`] then
-        //    dropped an asset that was perfectly patchable through its
-        //    other, `Patch`-side bundle.
-        // Sorting write-base bundles first (then by index) makes the pick
-        // both deterministic and the one that can actually be patched.
-        let write_base = write_base_for(game_root, superbundle_name);
         let mut scan_order: Vec<(Base, usize)> = effective.values().copied().collect();
         scan_order.sort_by_key(|(base, bundle_index)| (*base != write_base, *bundle_index));
 
         let mut sb_cache: HashMap<Base, Vec<u8>> = HashMap::new();
         for (base, bundle_index) in scan_order {
-            if remaining.is_empty() {
-                break;
-            }
             let bundle = match base {
                 Base::Data => &data_bundles.as_ref().expect("base=Data implies data_bundles is Some")[bundle_index],
                 Base::Patch => {
@@ -321,20 +341,47 @@ fn locate_assets(
             let Ok(bb) = BinaryBundle::parse(&sb_cache[&base], bundle.offset) else {
                 continue;
             };
-            for (asset_index, asset_name) in bb.ebx_and_res_names().enumerate() {
-                if remaining.remove(asset_name) {
-                    located.insert(
-                        asset_name.to_string(),
-                        AssetLocation {
-                            superbundle: superbundle_name.clone(),
-                            base,
-                            bundle_name: bundle.name.clone(),
-                            bundle_index,
-                            bundle_offset: bundle.offset,
-                            asset_index,
-                        },
-                    );
+            for (asset_index, key) in bb.keys().enumerate() {
+                if !wanted.contains(&key) {
+                    continue;
                 }
+                located.entry(key).or_default().push(AssetLocation::Bundle(BundleLocation {
+                    superbundle: superbundle_name.clone(),
+                    base,
+                    bundle_name: bundle.name.clone(),
+                    bundle_index,
+                    bundle_offset: bundle.offset,
+                    asset_index,
+                }));
+            }
+        }
+
+        // --- the .toc's own chunk table ---
+        if wanted_chunks.is_empty() {
+            continue;
+        }
+        let data_chunks = data_toc.as_ref().and_then(|d| superbundle::parse_toc_chunks(d).ok());
+        let patch_chunks = patch_toc.as_ref().and_then(|d| superbundle::parse_toc_chunks(d).ok());
+        let merge_chunks = data_chunks.is_some()
+            && patch_toc.as_ref().is_some_and(|d| superbundle::has_base_chunks(d).unwrap_or(false));
+        let mut seen: HashSet<ChunkGuid> = HashSet::new();
+        let mut tables: Vec<(Base, &Vec<TocChunk>)> = Vec::new();
+        if let Some(c) = &patch_chunks {
+            tables.push((Base::Patch, c));
+        }
+        if patch_chunks.is_none() || merge_chunks {
+            if let Some(c) = &data_chunks {
+                tables.push((Base::Data, c));
+            }
+        }
+        for (base, chunks) in tables {
+            for (data_index, entry) in chunks.iter().enumerate() {
+                if !wanted_chunks.contains(&entry.guid) || !seen.insert(entry.guid) {
+                    continue;
+                }
+                located.entry(AssetKey::Chunk(entry.guid)).or_default().push(AssetLocation::TocChunk(
+                    TocChunkLocation { superbundle: superbundle_name.clone(), base, data_index, entry: *entry },
+                ));
             }
         }
     }
@@ -381,11 +428,14 @@ fn next_free_cas_index(game_root: &Path, base: Base, install_bundle: &str) -> u3
     max_index.map_or(0, |m| m + 1)
 }
 
-/// Where one asset's replacement content will land in a freshly written
-/// `cas_NN.cas`.
-struct PlacedAsset<'a> {
-    location: &'a AssetLocation,
-    target: PatchTarget,
+/// The key an asset is installed under: ebx, res and chunks are separate
+/// namespaces (see [`AssetKey`]).
+fn asset_key(asset: &PatchedAsset) -> AssetKey {
+    match &asset.kind {
+        AssetKind::Ebx => AssetKey::Ebx(asset.path.clone()),
+        AssetKind::Res { .. } => AssetKey::Res(asset.path.clone()),
+        AssetKind::Chunk { guid, .. } => AssetKey::Chunk(*guid),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -439,13 +489,11 @@ pub fn install_mods_with_progress(
     mods: &[ModSource],
     mut progress: impl FnMut(InstallProgress<'_>),
 ) -> Result<InstallReport, InstallError> {
-    // 1. Parse every mod's payload, merging by asset path (later mod wins).
-    // Assets whose content block couldn't be matched to a record by sha1
-    // (see `PatchedAsset::block`'s docs - happens on larger, mixed-asset
-    // packs like community texture/vehicle bundles) are skipped rather than
-    // installed with wrong bytes; their paths are reported back so the
-    // caller can tell the user which assets were left untouched.
-    let mut merged: HashMap<String, PatchedAsset> = HashMap::new();
+    // 1. Parse every mod's payload, merging by asset (later mod wins).
+    // Ebx, res and chunks are separate namespaces (see `AssetKey`).
+    // Resources this engine can't install (new assets, custom-handler
+    // merges - see `fbmod::Unsupported`) are reported back, not guessed at.
+    let mut merged: HashMap<AssetKey, PatchedAsset> = HashMap::new();
     let mut content_unresolved: Vec<String> = Vec::new();
     for (index, m) in mods.iter().enumerate() {
         progress(InstallProgress::ParsingMod {
@@ -458,18 +506,25 @@ pub fn install_mods_with_progress(
             source,
         })?;
         for asset in assets {
-            if asset.block.is_none() {
-                content_unresolved.push(asset.path.clone());
-                continue;
-            }
-            merged.insert(asset.path.clone(), asset);
+            merged.insert(asset_key(&asset), asset);
         }
     }
+    merged.retain(|_, asset| {
+        let installable = asset.block.is_some()
+            && match &asset.kind {
+                AssetKind::Res { res_meta, .. } => res_meta.len() == 16,
+                _ => true,
+            };
+        if !installable {
+            content_unresolved.push(asset.path.clone());
+        }
+        installable
+    });
 
     let (layout, layout_data, layout_base) = load_layout(game_root)?;
 
-    // 2. Find which bundle currently holds each targeted asset.
-    let wanted: HashSet<&str> = merged.keys().map(String::as_str).collect();
+    // 2. Find every place each targeted asset is listed.
+    let wanted: HashSet<AssetKey> = merged.keys().cloned().collect();
     progress(InstallProgress::LocatingAssets { assets: wanted.len() });
     let located = locate_assets(game_root, &layout, &wanted)?;
 
@@ -479,75 +534,94 @@ pub fn install_mods_with_progress(
     // be *created*, not just added to the patch layer's table) are left
     // untouched rather than blocking the whole install: a pack can
     // legitimately mix thousands of patchable assets with a few new ones.
-    for path in merged.keys() {
-        if !located.contains_key(path) {
-            content_unresolved.push(path.clone());
+    for (key, asset) in &merged {
+        if !located.contains_key(key) {
+            content_unresolved.push(asset.path.clone());
+        }
+    }
+    merged.retain(|key, _| located.contains_key(key));
+    content_unresolved.sort();
+    content_unresolved.dedup();
+
+    // Which base each touched superbundle is written from, resolved once:
+    // it decides both the cas-file write order below and, per bundle or
+    // chunk, whether the written `.toc` already lists it (repoint in
+    // place) or has to have it added (see `locate_assets`).
+    let mut write_bases: HashMap<&str, Base> = HashMap::new();
+    for locations in located.values() {
+        for location in locations {
+            write_bases
+                .entry(location.superbundle())
+                .or_insert_with(|| write_base_for(game_root, location.superbundle()));
         }
     }
 
-    merged.retain(|path, _| located.contains_key(path));
-
-    // Which base each touched superbundle is written from, resolved once:
-    // it decides both the cas-file write order below and, per bundle,
-    // whether that bundle already has a `.toc` table entry we can repoint
-    // or has to be added to the table outright (see `bundles_to_add`).
-    let mut write_bases: HashMap<&str, Base> = HashMap::new();
-    for location in located.values() {
-        write_bases
-            .entry(location.superbundle.as_str())
-            .or_insert_with(|| write_base_for(game_root, &location.superbundle));
-    }
-
     // 3. Group targeted assets by install chunk, assign each a fresh cas
-    // file + offset, and build that chunk's new cas file bytes.
+    // file + offset, and build that chunk's new cas file bytes. An asset
+    // listed in several superbundles of the same install chunk is written
+    // once and shared.
     struct ChunkBuild {
         install_bundle: String,
         cas_index: u32,
         bytes: Vec<u8>,
     }
     let mut chunks: HashMap<u32, ChunkBuild> = HashMap::new();
-    let mut placements: HashMap<String, PlacedAsset> = HashMap::new();
+    let mut placed: HashMap<(AssetKey, u32), PatchTarget> = HashMap::new();
 
     // Deterministic order so repeated installs of the same mod set produce
-    // byte-identical cas files - by bundle position (superbundle,
-    // bundle_index, asset_index), matching Frosty's own real output
-    // (confirmed byte-for-byte; alphabetical-by-path does not match).
-    // Bundles being added from the other base sort after the write base's
-    // own, so a mod set that touches neither keeps the exact ordering that
-    // was verified against Frosty.
-    let mut asset_paths: Vec<&String> = merged.keys().collect();
-    asset_paths.sort_by_key(|path| {
-        let loc = &located[*path];
-        let from_other_base = loc.base != write_bases[loc.superbundle.as_str()];
-        (loc.superbundle.as_str(), from_other_base, loc.bundle_index, loc.asset_index)
+    // byte-identical cas files - by position (superbundle, bundle_index,
+    // asset_index), matching Frosty's own real output (confirmed
+    // byte-for-byte; alphabetical-by-path does not match). Bundles being
+    // added from the other base sort after the write base's own, and
+    // `.toc` chunk-table entries after all bundles of their superbundle,
+    // so a mod set that touches neither keeps the exact ordering that was
+    // verified against Frosty.
+    let mut occurrences: Vec<(&AssetKey, &AssetLocation)> =
+        located.iter().flat_map(|(key, locations)| locations.iter().map(move |l| (key, l))).collect();
+    occurrences.sort_by(|(ka, a), (kb, b)| {
+        let order = |l: &AssetLocation| match l {
+            AssetLocation::Bundle(b) => {
+                let from_other_base = b.base != write_bases[b.superbundle.as_str()];
+                (b.superbundle.clone(), from_other_base as u8, b.bundle_index, b.asset_index)
+            }
+            AssetLocation::TocChunk(t) => (t.superbundle.clone(), 2, t.base as usize, t.data_index),
+        };
+        order(a).cmp(&order(b)).then_with(|| ka.cmp(kb))
     });
 
-    for path in asset_paths {
-        let location = &located[path];
-        let asset = &merged[path];
-        let (chunk_index, chunk) = layout
-            .install_chunk_for_superbundle(&location.superbundle)
-            .ok_or_else(|| InstallError::NoInstallChunkForSuperbundle(location.superbundle.clone()))?;
-
+    for (key, location) in &occurrences {
+        let (chunk_index, chunk) = location.install_chunk(&layout)?;
+        if placed.contains_key(&((*key).clone(), chunk_index)) {
+            continue;
+        }
         let build = chunks.entry(chunk_index).or_insert_with(|| ChunkBuild {
             install_bundle: chunk.install_bundle.clone(),
             cas_index: next_free_cas_index(game_root, layout_base, &chunk.install_bundle),
             bytes: Vec::new(),
         });
-
-        let block = asset.block.as_ref().expect("only content-resolved assets are merged");
+        let asset = &merged[*key];
+        let block = asset.block.as_ref().expect("only installable assets are merged");
         let cas_offset = build.bytes.len() as u32;
         build.bytes.extend_from_slice(block);
-        placements.insert(
-            path.clone(),
-            PlacedAsset {
-                location,
-                target: PatchTarget {
-                    new_original_size: asset.decompressed_size,
-                    cas_offset,
-                    cas_size: block.len() as u32,
-                    sha1: asset.sha1,
-                },
+        let extra = match &asset.kind {
+            AssetKind::Ebx => TargetExtra::None,
+            AssetKind::Res { res_type, res_rid, res_meta } => TargetExtra::Res {
+                res_type: *res_type,
+                res_rid: *res_rid,
+                res_meta: res_meta.as_slice().try_into().expect("checked to be 16 bytes above"),
+            },
+            AssetKind::Chunk { logical_offset, logical_size, .. } => {
+                TargetExtra::Chunk { logical_offset: *logical_offset, logical_size: *logical_size }
+            }
+        };
+        placed.insert(
+            ((*key).clone(), chunk_index),
+            PatchTarget {
+                new_original_size: asset.decompressed_size,
+                cas_offset,
+                cas_size: block.len() as u32,
+                sha1: asset.sha1,
+                extra,
             },
         );
     }
@@ -560,10 +634,10 @@ pub fn install_mods_with_progress(
     }
     fs::create_dir_all(&win32_dir).map_err(|e| io(&win32_dir, e))?;
 
-    // 5. Write each touched superbundle's patched .sb + verbatim .toc.
+    // 5. Write each touched superbundle's patched .sb + .toc.
     let mut patched_superbundles: HashSet<&str> = HashSet::new();
-    for placed in placements.values() {
-        patched_superbundles.insert(placed.location.superbundle.as_str());
+    for (_, location) in &occurrences {
+        patched_superbundles.insert(location.superbundle());
     }
     let mut superbundles_patched: Vec<String> = patched_superbundles.iter().map(|s| s.to_string()).collect();
     superbundles_patched.sort();
@@ -574,42 +648,51 @@ pub fn install_mods_with_progress(
             total: superbundles_patched.len(),
             name: superbundle_name,
         });
+        let sb_err = |source: SuperbundleError| InstallError::Superbundle {
+            superbundle: superbundle_name.clone(),
+            source,
+        };
         let base = write_bases[superbundle_name.as_str()];
         let other_base = match base {
             Base::Patch => Base::Data,
             Base::Data => Base::Patch,
         };
 
-        let mut toc_data = read_file(&superbundle_toc_path(game_root, base, superbundle_name))?;
-        let mut sb_data = read_file(&superbundle_sb_path(game_root, base, superbundle_name))?;
+        let target_of = |key: &AssetKey, location: &AssetLocation| -> Result<(u32, u32, PatchTarget), InstallError> {
+            let (chunk_index, _) = location.install_chunk(&layout)?;
+            Ok((chunk_index, chunks[&chunk_index].cas_index, placed[&(key.clone(), chunk_index)]))
+        };
 
-        // Group targeted assets by the bundle holding them. Keyed by
-        // (base, bundle_index) because a superbundle's bundles can come
+        let mut toc_data = read_file(&superbundle_toc_path(game_root, base, superbundle_name))?;
+        let sb_path = superbundle_sb_path(game_root, base, superbundle_name);
+        let mut sb_data = if sb_path.exists() { Some(read_file(&sb_path)?) } else { None };
+
+        // Group targeted bundle entries by the bundle holding them. Keyed
+        // by (base, bundle_index) because a superbundle's bundles can come
         // from either base and `bundle_index` is only meaningful within
         // one base's own table.
-        type BundleTargets<'a> = (u64, &'a str, HashMap<&'a str, PatchTarget>);
+        type BundleTargets<'a> = (u64, &'a str, HashMap<AssetKey, PatchTarget>);
         let mut targets_by_bundle: HashMap<(Base, usize), BundleTargets> = HashMap::new();
-        for (path, placed) in &placements {
-            if &placed.location.superbundle != superbundle_name {
-                continue;
+        let mut toc_chunk_edits: Vec<(&TocChunkLocation, (u32, u32, PatchTarget))> = Vec::new();
+        // Every bundle entry of one superbundle shares its install chunk.
+        let mut bundle_cas: Option<(u32, u32)> = None;
+        for (key, location) in &occurrences {
+            match location {
+                AssetLocation::Bundle(b) if &b.superbundle == superbundle_name => {
+                    let (chunk_index, cas_index, target) = target_of(key, location)?;
+                    bundle_cas = Some((chunk_index, cas_index));
+                    targets_by_bundle
+                        .entry((b.base, b.bundle_index))
+                        .or_insert_with(|| (b.bundle_offset, b.bundle_name.as_str(), HashMap::new()))
+                        .2
+                        .insert((*key).clone(), target);
+                }
+                AssetLocation::TocChunk(t) if &t.superbundle == superbundle_name => {
+                    toc_chunk_edits.push((t, target_of(key, location)?));
+                }
+                _ => {}
             }
-            targets_by_bundle
-                .entry((placed.location.base, placed.location.bundle_index))
-                .or_insert_with(|| {
-                    (
-                        placed.location.bundle_offset,
-                        placed.location.bundle_name.as_str(),
-                        HashMap::new(),
-                    )
-                })
-                .2
-                .insert(path.as_str(), placed.target);
         }
-
-        let (chunk_index, _) = layout
-            .install_chunk_for_superbundle(superbundle_name)
-            .ok_or_else(|| InstallError::NoInstallChunkForSuperbundle(superbundle_name.clone()))?;
-        let cas_index = chunks[&chunk_index].cas_index;
 
         // The other base's `.sb`, read only if some targeted bundle
         // actually lives there.
@@ -628,26 +711,21 @@ pub fn install_mods_with_progress(
         for key in bundle_keys {
             let (bundle_offset, bundle_name, targets) = &targets_by_bundle[key];
             let from_write_base = key.0 == base;
+            let sb_out = sb_data.as_mut().ok_or_else(|| {
+                sb_err(SuperbundleError::TooShort { expected: 1, actual: 0 }) // a bundle hit implies an .sb
+            })?;
             let source_sb: &[u8] = if from_write_base {
-                &sb_data
+                sb_out
             } else {
                 if other_sb_data.is_none() {
-                    other_sb_data =
-                        Some(read_file(&superbundle_sb_path(game_root, other_base, superbundle_name))?);
+                    other_sb_data = Some(read_file(&superbundle_sb_path(game_root, other_base, superbundle_name))?);
                 }
                 other_sb_data.as_ref().expect("just filled in")
             };
 
-            let bb = BinaryBundle::parse(source_sb, *bundle_offset).map_err(|source| InstallError::Superbundle {
-                superbundle: superbundle_name.clone(),
-                source,
-            })?;
-            let rebuilt = bb
-                .rebuild_patched(source_sb, chunk_index, cas_index, targets)
-                .map_err(|source| InstallError::Superbundle {
-                    superbundle: superbundle_name.clone(),
-                    source,
-                })?;
+            let (chunk_index, cas_index) = bundle_cas.expect("set for every superbundle with a bundle target");
+            let bb = BinaryBundle::parse(source_sb, *bundle_offset).map_err(sb_err)?;
+            let rebuilt = bb.rebuild_patched(source_sb, chunk_index, cas_index, targets).map_err(sb_err)?;
 
             // Appended, not overwritten in place: rebuild_patched's output
             // is generally a different length than the original bundle
@@ -656,17 +734,13 @@ pub fn install_mods_with_progress(
             // needing to shift every other bundle's .toc-recorded offset.
             // A bundle taken from the other base is appended the same way -
             // it just has no old offset to begin with.
-            let new_offset = sb_data.len() as u64;
+            let sb_out = sb_data.as_mut().expect("checked above");
+            let new_offset = sb_out.len() as u64;
             let new_size = rebuilt.len() as u32;
-            sb_data.extend_from_slice(&rebuilt);
+            sb_out.extend_from_slice(&rebuilt);
 
             if from_write_base {
-                superbundle::patch_bundle_table_entry(&mut toc_data, key.1, new_offset, new_size).map_err(
-                    |source| InstallError::Superbundle {
-                        superbundle: superbundle_name.clone(),
-                        source,
-                    },
-                )?;
+                superbundle::patch_bundle_table_entry(&mut toc_data, key.1, new_offset, new_size).map_err(sb_err)?;
             } else {
                 bundles_to_add.push(superbundle::BundleEntry {
                     name: bundle_name.to_string(),
@@ -682,21 +756,43 @@ pub fn install_mods_with_progress(
             // in-place path above is the one verified byte-for-byte
             // against real Frosty output, so mod sets that don't need a
             // new table entry keep taking it unchanged.
-            let mut bundles =
-                superbundle::parse_toc(&toc_data).map_err(|source| InstallError::Superbundle {
-                    superbundle: superbundle_name.clone(),
-                    source,
-                })?;
+            let mut bundles = superbundle::parse_toc(&toc_data).map_err(sb_err)?;
             bundles.append(&mut bundles_to_add);
-            toc_data =
-                superbundle::rebuild_toc(&toc_data, &bundles).map_err(|source| InstallError::Superbundle {
-                    superbundle: superbundle_name.clone(),
-                    source,
-                })?;
+            toc_data = superbundle::rebuild_toc(&toc_data, &bundles).map_err(sb_err)?;
         }
 
-        let rel = moddata_relative(&format!("{superbundle_name}.sb"));
-        write_file(&patch_dir.join(&rel), &sb_data)?;
+        // The `.toc`'s own chunk table: entries the written `.toc` already
+        // has are repointed in place; ones only the other base lists are
+        // added, which rebuilds the table (its hash map depends on the
+        // count). Done after the bundle-table rebuild above, which copies
+        // the chunk sections verbatim and so keeps `data_index` valid.
+        let mut chunks_to_add: Vec<TocChunk> = Vec::new();
+        for (location, (chunk_index, cas_index, target)) in &toc_chunk_edits {
+            let narrow = |v: u32| u8::try_from(v).map_err(|_| sb_err(SuperbundleError::UnexpectedTocLayout));
+            let entry = TocChunk {
+                is_patch: true,
+                catalog: narrow(*chunk_index)?,
+                cas: narrow(*cas_index)?,
+                offset: target.cas_offset,
+                size: target.cas_size,
+                ..location.entry
+            };
+            if location.base == base {
+                superbundle::patch_toc_chunk(&mut toc_data, location.data_index, &entry).map_err(sb_err)?;
+            } else {
+                chunks_to_add.push(entry);
+            }
+        }
+        if !chunks_to_add.is_empty() {
+            let mut all = superbundle::parse_toc_chunks(&toc_data).map_err(sb_err)?;
+            all.append(&mut chunks_to_add);
+            toc_data = superbundle::rebuild_toc_chunks(&toc_data, &all).map_err(sb_err)?;
+        }
+
+        if let Some(sb_data) = &sb_data {
+            let rel = moddata_relative(&format!("{superbundle_name}.sb"));
+            write_file(&patch_dir.join(&rel), sb_data)?;
+        }
         zero_toc_signature_block(&mut toc_data);
         let rel = moddata_relative(&format!("{superbundle_name}.toc"));
         write_file(&patch_dir.join(&rel), &toc_data)?;
@@ -835,7 +931,7 @@ pub fn install_mods_with_progress(
         }
     }
 
-    let assets_patched = placements.len();
+    let assets_patched = merged.len();
     Ok(InstallReport {
         superbundles_patched,
         assets_patched,
@@ -897,43 +993,52 @@ mod tests {
     fn real_locate_assets_finds_bundle_that_only_exists_in_data_not_in_patchs_overlay() {
         let game = nfs_heat_path();
         let (layout, _, _) = load_layout(&game).expect("load_layout");
-        let wanted: HashSet<&str> = ["levels/mainlevel/bakinglights_citytunnel"].into_iter().collect();
+        let name = "levels/mainlevel/bakinglights_citytunnel";
+        let wanted: HashSet<AssetKey> = [AssetKey::Ebx(name.into()), AssetKey::Res(name.into())].into_iter().collect();
         let located = locate_assets(&game, &layout, &wanted).expect("locate_assets should find this asset in Data");
-        let location = &located["levels/mainlevel/bakinglights_citytunnel"];
-        assert_eq!(
-            location.base,
-            Base::Data,
-            "this bundle only exists in Data, not in the Patch overlay for this superbundle"
-        );
+        let locations: Vec<&AssetLocation> = located.values().flatten().collect();
+        assert!(!locations.is_empty(), "not found at all");
+        for location in locations {
+            let AssetLocation::Bundle(b) = location else { panic!("expected a bundle location") };
+            assert_eq!(b.base, Base::Data, "this bundle only exists in Data, not in the Patch overlay for this superbundle");
+        }
     }
 
-    /// Regression test for the nondeterministic bundle pick found while
-    /// re-triaging the user's real profile's `content_unresolved` list
-    /// (see `docs/ROADMAP.md`'s 2026-09-19 update).
     /// `ui/map/logic/cantriggermaptransition` lives in *three* bundles of
     /// `Win32/levels/mainlevel/mainlevel`: `Win32/levels/gamelogic/map`
-    /// (in both `Data` and `Patch`) and `Win32/levels/gamelogic/
-    /// teleportation` (`Data` only). Since that superbundle writes through
-    /// `Patch`, only the `map` bundle's location is patchable — picking
-    /// `teleportation` got the asset silently dropped by `install_mods`'s
-    /// base-mismatch filter. Asserted over repeated calls because the old
-    /// bug was a `HashMap` iteration order, so a single call could pass by
-    /// luck.
+    /// (in both `Data` and `Patch`, Patch winning) and
+    /// `Win32/levels/gamelogic/teleportation` (`Data` only). Every bundle
+    /// the game would load it from has to be patched - the effective `map`
+    /// (Patch) and `teleportation` (Data, added to the written `.toc`) -
+    /// in the same order on every call: the order decides the cas layout,
+    /// and an old version of this lookup varied with `HashMap` iteration
+    /// (`docs/ROADMAP.md`, 2026-09-19).
     #[test]
     #[ignore = "requires a real NFS Heat install; run manually with `cargo test -- --ignored`"]
-    fn real_locate_assets_prefers_the_write_bases_bundle_when_an_asset_is_in_several() {
+    fn real_locate_assets_lists_every_effective_bundle_in_a_stable_order() {
         let game = nfs_heat_path();
         let (layout, _, _) = load_layout(&game).expect("load_layout");
-        let wanted: HashSet<&str> = ["ui/map/logic/cantriggermaptransition"].into_iter().collect();
-        for _ in 0..8 {
-            let located = locate_assets(&game, &layout, &wanted).expect("locate_assets");
-            let location = &located["ui/map/logic/cantriggermaptransition"];
-            assert_eq!(
-                location.base,
-                write_base_for(&game, &location.superbundle),
-                "must pick the bundle in the base this superbundle actually writes through, \
-                 not whichever one HashMap iteration happened to reach first"
-            );
+        let key = AssetKey::Ebx("ui/map/logic/cantriggermaptransition".into());
+        let wanted: HashSet<AssetKey> = [key.clone()].into_iter().collect();
+        let describe = |located: &HashMap<AssetKey, Vec<AssetLocation>>| -> Vec<(Base, String)> {
+            located[&key]
+                .iter()
+                .map(|l| match l {
+                    AssetLocation::Bundle(b) => (b.base, b.bundle_name.clone()),
+                    AssetLocation::TocChunk(_) => panic!("an ebx can't be a toc chunk"),
+                })
+                .collect()
+        };
+        let first = describe(&locate_assets(&game, &layout, &wanted).expect("locate_assets"));
+        assert_eq!(
+            first,
+            [
+                (Base::Patch, "Win32/levels/gamelogic/map".to_string()),
+                (Base::Data, "Win32/levels/gamelogic/teleportation".to_string()),
+            ]
+        );
+        for _ in 0..4 {
+            assert_eq!(describe(&locate_assets(&game, &layout, &wanted).expect("locate_assets")), first);
         }
     }
 
@@ -959,7 +1064,7 @@ mod tests {
     #[ignore = "requires a real NFS Heat install and the user's UNITE mod files; run manually with `cargo test -- --ignored`. Overwrites and restores this machine's real ModData directory."]
     fn real_install_adds_data_only_bundles_into_the_patch_layers_toc() {
         const MOD_DIR: &str =
-            "/home/daelon4ik/Загрузки/UNITE Heat Online Pack-37-3-5-1755965922/UNITE Heat 3.5 Online Pack";
+            "/home/daelon4ik/Загрузки/UNITE Heat 3.5 Online Pack";
         // (superbundle, Data-only bundle, one asset the mod patches in it).
         const ADDED: &[(&str, &str, &str)] = &[
             (
@@ -1038,6 +1143,61 @@ mod tests {
                 }
             }
 
+            // Chunks (2026-12-12): every written .toc's chunk table still
+            // resolves by id, and the mod's chunks - in `chunksN.toc`
+            // tables, including ones only Data listed, and in bundles -
+            // point at our cas.
+            let targeted: HashSet<AssetKey> = mods
+                .iter()
+                .flat_map(|m| fbmod::parse_patch_payload(&m.fbmod_path).unwrap())
+                .map(|a| asset_key(&a))
+                .collect();
+            let mod_chunks: HashSet<ChunkGuid> = mods
+                .iter()
+                .flat_map(|m| fbmod::parse_patch_payload(&m.fbmod_path).unwrap())
+                .filter_map(|a| match a.kind {
+                    AssetKind::Chunk { guid, .. } => Some(guid),
+                    _ => None,
+                })
+                .collect();
+            let mut toc_chunks_repointed = 0;
+            for superbundle in &report.superbundles_patched {
+                let toc = read_written(superbundle, "toc");
+                let chunks = superbundle::parse_toc_chunks(&toc).expect("parse written chunk table");
+                let (hash_map, ids) = superbundle::parse_toc_chunk_index(&toc).unwrap();
+                for c in &chunks {
+                    assert_eq!(ids[superbundle::lookup_chunk_slot(&hash_map, c.guid).unwrap()], c.guid, "{superbundle}");
+                    if mod_chunks.contains(&c.guid) {
+                        assert!(c.is_patch, "{superbundle}: mod chunk {} must point at the layer", c.guid);
+                        toc_chunks_repointed += 1;
+                    }
+                }
+            }
+            assert!(toc_chunks_repointed >= 349, "only {toc_chunks_repointed} toc chunk entries repointed");
+            let logo = ChunkGuid::parse_str("4cf81925-2943-072a-eb81-087e340239f5").unwrap();
+            let toc = read_written("Win32/globals", "toc");
+            let sb = read_written("Win32/globals", "sb");
+            let entry = superbundle::parse_toc(&toc)
+                .unwrap()
+                .into_iter()
+                .find(|b| b.name == "Win32/configurations/gameconfigurations/gameconfiguration")
+                .unwrap();
+            let bundle = BinaryBundle::parse(&sb, entry.offset).unwrap();
+            let k = bundle.chunks.iter().position(|c| c.guid == logo).expect("save icon chunk in gameconfiguration");
+            let locations = bundle.asset_locations(&sb).unwrap();
+            assert!(locations[bundle.ebx.len() + bundle.res.len() + k].ident.is_patch);
+            // ...while the same-named texture ebx keeps its vanilla location.
+            let ebx = bundle.ebx.iter().position(|e| e.name == "ui/textures/common/nfs_save_icon_logo").unwrap();
+            let vanilla_toc = read_file(&superbundle_toc_path(&game, Base::Patch, "Win32/globals")).unwrap();
+            let vanilla_sb = read_file(&superbundle_sb_path(&game, Base::Patch, "Win32/globals")).unwrap();
+            let vanilla_entry = superbundle::parse_toc(&vanilla_toc)
+                .unwrap()
+                .into_iter()
+                .find(|b| b.name == entry.name)
+                .unwrap();
+            let vanilla = BinaryBundle::parse(&vanilla_sb, vanilla_entry.offset).unwrap();
+            assert_eq!(locations[ebx], vanilla.asset_locations(&vanilla_sb).unwrap()[ebx], "ebx must not be repointed");
+
             for (superbundle_name, bundle_name, asset) in ADDED {
                 let toc = read_written(superbundle_name, "toc");
                 let sb = read_written(superbundle_name, "sb");
@@ -1079,48 +1239,16 @@ mod tests {
                     our_locations[asset_index].ident.is_patch,
                     "a patched asset resolves against the ModData layer, so its identifier must say isPatch"
                 );
-                for i in 0..our_names.len() {
+                for (i, key) in ours.keys().enumerate() {
                     if our_locations[i] == vanilla_locations[i] {
                         continue;
                     }
-                    assert!(
-                        merged_asset_paths().contains(our_names[i]),
-                        "{bundle_name}: '{}' moved but isn't an asset any mod targets",
-                        our_names[i]
-                    );
+                    assert!(targeted.contains(&key), "{bundle_name}: {key} moved but isn't an asset any mod targets");
                 }
             }
         });
     }
 
-    /// The asset paths the UNITE profile's mods target, used by the
-    /// write_base test to tell "the mod patched this" apart from "we
-    /// corrupted a neighbour". Parsing the 96MB pack again just for this
-    /// would dominate the test's runtime, so only the 15 paths that reach
-    /// a Data-only bundle are listed - the ones that can appear inside an
-    /// added bundle.
-    fn merged_asset_paths() -> HashSet<&'static str> {
-        [
-            "levels/mainlevel/playergarage_lms",
-            "levels/mainlevel/playergarage_cinematic_lms",
-            "levels/mainlevel/bakinglights_palmerabay",
-            "levels/mainlevel/bakinglights_palmcityraceway",
-            "levels/mainlevel/bakinglights_citytunnel",
-            "vehicles/player/car_mazda_rx7spiritr_2002/customisation/car_mazda_rx7spiritr_2002_spoiler_setdd",
-            "vehicles/player/car_lamborghini_aventadorlp7004_2014/car_lamborghini_aventadorlp7404sroadster_2018",
-            "vehicles/player/car_lamborghini_aventadorlp7404s_2018/car_lamborghini_aventadorlp7404sv_2018",
-            "vehicles/player/car_lamborghini_aventadorlp7404s_2018/car_lamborghini_aventadorlp7404svr_2018",
-            "vehicles/tuning/car_lamborghini_aventadorlp7404sv_2018/car_lamborghini_aventadorlp7404sv_2018_xcarconfig",
-            "vehicles/tuning/car_lamborghini_aventadorlp7404s_2018/car_lamborghini_aventadorlp7404s_2018_xcarconfig",
-            "vehicles/player/car_honda_s2000ultimateedition_2009/textures/car_honda_s2000ultimateedition_2009_light_taillights_setj_d",
-            "vehicles/player/car_honda_s2000ultimateedition_2009/textures/car_honda_s2000ultimateedition_2009_light_taillights_setj_e",
-            "vehicles/player/car_honda_s2000ultimateedition_2009/textures/car_honda_s2000ultimateedition_2009_light_taillights_setj_m",
-            "vehicles/player/car_honda_s2000ultimateedition_2009/textures/car_honda_s2000ultimateedition_2009_light_taillights_setj_in_nd",
-            "vehicles/player/car_honda_s2000ultimateedition_2009/textures/car_honda_s2000ultimateedition_2009_lightglass_taillights_setj_e",
-        ]
-        .into_iter()
-        .collect()
-    }
 
     /// SHA-1 of the `cas` file our install engine produces for
     /// `NitroPower_2x.fbmod` against this machine's NFS Heat - see
@@ -1164,7 +1292,7 @@ mod tests {
         with_real_mod_data_restored(|| {
             let mods = [ModSource {
                 fbmod_path: PathBuf::from(
-                    "/home/daelon4ik/Загрузки/FrostyModManager (2)/Mods/NeedForSpeedHeat/NitroPower_2x.fbmod",
+                    "/home/daelon4ik/Загрузки/NitroPowerMultipliers 728 1 2026-07-06T07-56Z psXnKKdNU/mods/NitroPower_2x.fbmod",
                 ),
                 name: "Nitro Power 2x".to_string(),
                 version: "1.0.0".to_string(),

@@ -115,6 +115,12 @@ Frosty 1.0.6.2) схема гораздо проще:
 > через `steam -applaunch <id> -dataPath ModData/Default`; запуск «без
 > модов» — тот же запуск без аргумента. Ниже «`-datapath` не нужен»
 > читать как «shim.exe/инъекция не нужны, а `-dataPath` нужен».
+>
+> **И ещё (2026-11-01):** «DLL не нужны» верно только для *нашего* кода.
+> Игра проверяет подпись каждого `.toc`, а слой её нести не может; обходит
+> это `CryptBase.dll` от Frosty в папке игры, и под Proton он грузится
+> лишь с override `cryptbase=native,builtin` — его ставит
+> `modmgr_core::proton` (см. ROADMAP, обновление 2026-11-01).
 
 **Вывод: DLL-инъекция, shim.exe и OverlayFS не нужны вообще.**
 Наш install-engine должен уметь:

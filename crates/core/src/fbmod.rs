@@ -1,34 +1,33 @@
 //! Reader for Frosty's `.fbmod` mod format.
 //!
-//! The exact binary layout is not fully reverse-engineered yet (see
-//! `docs/FILE_FORMATS.md` in the repo root for the raw findings from
-//! hexdumping real mod files). What's confirmed on real `NitroPower_*.fbmod`
-//! samples:
-//! - files start with the magic string `FROSTY`;
-//! - the game/tool "profile" name (e.g. `NeedForSpeedHeat`) is stored
-//!   length-prefixed rather than NUL-terminated, right after a small
-//!   numeric header — we don't parse it yet (see `profile` field below);
-//! - immediately after that, five NUL-terminated printable-ASCII strings
-//!   follow in a fixed order: mod name, an unidentified short tag (e.g.
-//!   `"hex"`), category, mod version, description;
-//! - after that come zero or more named embedded-image slot labels
-//!   (`"Icon"`, and/or `"Screenshot0"`..`"Screenshot3"` if the mod ships
-//!   screenshots) followed by binary image payloads, then the list of
-//!   asset paths this mod patches (e.g.
-//!   `vehicles/tuning/performanceupgrades/nos/nos_6_power_config`).
+//! The layout is the one `FrostyModWriter`/`FrostyModReader` define in the
+//! open FrostyToolsuite source (`FrostyPlugin/IO/FrostyModReader.cs`,
+//! `FrostyPlugin/Mod/*Resource.cs`), confirmed on every real mod on the
+//! dev machine (format versions 4 and 5) — see `docs/FILE_FORMATS.md`,
+//! 2026-12-12 update:
 //!
-//! Rather than guess the exact byte offsets/lengths of the numeric header
-//! and the image slot labels (which vary depending on whether screenshots
-//! are present), this parser takes the five metadata fields by fixed
-//! position and recovers asset paths by content (any NUL-terminated
-//! printable string containing `/`), skipping past that variable-length
-//! middle section entirely. This degrades gracefully on files that don't
-//! match the expected shape, rather than silently producing wrong offsets.
+//! ```text
+//! "FROSTY\0\x01" | u32 version | i64 dataOffset | i32 dataCount
+//! | u8-length profile name | i32 gameVersion
+//! | NUL strings: title, author, category, version, description[, link (v5+)]
+//! | i32 resourceCount | resources…            (ends exactly at dataOffset)
+//! | dataCount × (i64 offset, i64 size)       (at dataOffset)
+//! | data                                     (offsets relative to here)
+//! ```
+//!
+//! Each resource starts with a type byte (0 embedded, 1 ebx, 2 res,
+//! 3 chunk, 4 bundle) and a common part (`BaseModResource.Read`); res and
+//! chunk resources carry extra fields. A modified asset's data is the raw
+//! on-disk block chain, ready to be written into a `.cas` file as is.
+//!
+//! [`parse_bytes`] still falls back to a content-based scan for the
+//! manifest (title, asset names) when a file doesn't fit this layout, so
+//! the GUI can show *something* for an odd file; installing needs the real
+//! layout ([`parse_patch_payload_bytes`]).
 
-use crate::superbundle::{CompressionType, OodleBlockHeader};
+use crate::superbundle::ChunkGuid;
 use serde::Serialize;
-use sha1::{Digest, Sha1};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -64,8 +63,9 @@ pub struct FbModManifest {
     /// `"AntiLoser"`) — the mod's author, per `FrostyModWriter`'s field
     /// order (see [`parse_header`]). Name kept for compatibility.
     pub unknown_tag: Option<String>,
-    /// Asset paths this mod touches, e.g.
-    /// `vehicles/tuning/performanceupgrades/nos/nos_6_power_config`.
+    /// Assets this mod modifies: ebx/res names (e.g.
+    /// `vehicles/tuning/performanceupgrades/nos/nos_6_power_config`) and
+    /// chunk ids, each once, in file order.
     pub asset_paths: Vec<String>,
 }
 
@@ -81,6 +81,16 @@ pub fn parse_bytes(data: &[u8]) -> Result<FbModManifest, FbModError> {
 
     if let Some(header) = parse_header(data) {
         let mut manifest = header.manifest;
+        if let Ok(file) = parse_file_bytes(data) {
+            let mut seen = HashSet::new();
+            manifest.asset_paths = file
+                .assets
+                .into_iter()
+                .map(|a| a.path)
+                .filter(|p| seen.insert(p.clone()))
+                .collect();
+            return Ok(manifest);
+        }
         manifest.asset_paths = extract_nul_terminated_strings(&data[header.end..])
             .into_iter()
             .filter(|s| is_asset_pathish(s))
@@ -206,359 +216,317 @@ fn is_asset_pathish(s: &str) -> bool {
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
 }
+/// Which kind of game asset a mod resource replaces, with the fields the
+/// install-engine has to write back into the game's tables for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssetKind {
+    Ebx,
+    /// `res_meta` is the bundle's per-res 16-byte meta block (texture
+    /// headers keep size info there, so it has to follow the content).
+    Res { res_type: u32, res_rid: u64, res_meta: Vec<u8> },
+    /// A chunk, named by its id. `logical_offset`/`logical_size` go into a
+    /// bundle's chunk table; `toc_chunk` is Frosty's `IsTocChunk` flag
+    /// (also listed in a superbundle `.toc`'s own chunk table) — kept for
+    /// reference only, because this game also keeps such chunks in bundles
+    /// (the install-engine looks in both places either way).
+    Chunk {
+        guid: ChunkGuid,
+        range_start: u32,
+        range_end: u32,
+        logical_offset: u32,
+        logical_size: u32,
+        h32: i32,
+        first_mip: i32,
+        toc_chunk: bool,
+    },
+}
+
+impl AssetKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            AssetKind::Ebx => "ebx",
+            AssetKind::Res { .. } => "res",
+            AssetKind::Chunk { .. } => "chunk",
+        }
+    }
+}
+
+/// Why a resource the mod modifies can't be installed by this engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unsupported {
+    /// The asset doesn't exist in the game yet (`IsAdded`): it needs a new
+    /// table entry in some bundle, not a replacement.
+    AddedAsset,
+    /// The data is input for a Frosty custom action handler (e.g. a
+    /// localization merge), not the asset's final bytes.
+    CustomHandler(u32),
+}
 
 /// One asset this mod replaces the content of. See [`parse_patch_payload`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatchedAsset {
+    pub kind: AssetKind,
+    /// Asset name for ebx/res; the id's text form for chunks.
     pub path: String,
-    /// SHA1 of `block` (the whole on-disk bytes: 8-byte Oodle header +
-    /// compressed payload) - **not** of the decompressed content. Confirmed
-    /// by hashing both and comparing against this field on real samples
-    /// (see the 2026-09 dated update in `docs/FILE_FORMATS.md`). Used to
-    /// pair each directory entry with its true record - see `block`'s docs.
+    /// SHA1 of `block` (the whole on-disk bytes, block headers included) -
+    /// what bundles store in their sha1 table.
     pub sha1: [u8; 20],
-    /// Size of the new content once decompressed - matches `originalSize`
-    /// in `BinaryBundle` metadata and `OodleBlockHeader::decompressed_size`
-    /// of `block`.
+    /// Size of the content once decompressed (`originalSize` in a bundle's
+    /// ebx/res table). Frosty stores 0 for chunks.
     pub decompressed_size: u32,
-    /// Raw on-disk bytes for this asset's replacement content: the same
-    /// 8-byte big-endian Oodle block header format used inside `.cas` files
-    /// (see [`crate::superbundle::OodleBlockHeader`]), followed by the
-    /// compressed payload. Ready to be written as-is into a freshly created
-    /// `.cas` file - no re-compression needed (see [`crate::install`]).
-    ///
-    /// `None` when no content block in the file hashes (via `sha1`, see
-    /// above) to this record's declared `sha1` - directory-entry order does
-    /// **not** match record-table order on larger, mixed-asset-type mods
-    /// (confirmed on `UNITE Heat 3.5.fbmod`: a constant +344 offset for
-    /// 8279 of 8623 records, with the remaining 344 directory entries
-    /// being much larger multi-page blobs - very likely Chunk-type asset
-    /// data - that don't hash-match any record at all). Positional zipping
-    /// was tried first and silently produced wrong bytes for ~98% of a
-    /// large mixed pack; matching by `sha1` instead is order-independent
-    /// and both self-validating (a hash either matches or it doesn't) and
-    /// honest about what it couldn't resolve. See `docs/FILE_FORMATS.md`.
+    /// Raw on-disk bytes of the replacement: a chain of Frostbite blocks
+    /// (8-byte header, see [`crate::superbundle::OodleBlockHeader`], plus
+    /// payload), written into a fresh `.cas` file as is. `None` when the
+    /// engine can't install this resource, see `unsupported`.
     pub block: Option<Vec<u8>>,
+    pub unsupported: Option<Unsupported>,
+    /// Name hashes of bundles the mod wants this asset *added* to
+    /// (`bundlesToAdd`). Not supported yet: the asset is still replaced
+    /// where it already exists.
+    pub added_bundles: Vec<i32>,
 }
 
-/// Scans for NUL-terminated, printable, asset-path-shaped strings (the same
-/// shape `FbModManifest::asset_paths` looks for) but keeps their byte
-/// offset, since [`parse_patch_payload`] needs to read the fixed-layout
-/// record surrounding each occurrence, not just the string.
-fn scan_path_occurrences(data: &[u8]) -> Vec<(usize, &str)> {
-    let mut out = Vec::new();
-    let mut i = MAGIC.len();
-    while i < data.len() {
-        if data[i] == 0 {
-            i += 1;
-            continue;
+/// Everything in a `.fbmod` file, read by its real layout (module docs).
+#[derive(Debug, Clone)]
+pub struct FbModFile {
+    pub version: u32,
+    pub profile: String,
+    pub game_version: i32,
+    /// title, author, category, version, description, link (v5+).
+    pub details: Vec<String>,
+    pub assets: Vec<PatchedAsset>,
+}
+
+const MOD_MAGIC: u64 = 0x0100_5954_534F_5246; // "FROSTY\0\x01"
+
+const FLAG_ADDED: u8 = 0x08;
+const FLAG_TOC_CHUNK: u8 = 0x02;
+
+struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], FbModError> {
+        let end = self.pos.checked_add(n).filter(|&e| e <= self.data.len()).ok_or_else(|| {
+            FbModError::MalformedPayload(format!("{n} bytes at offset {} run past the end of the file", self.pos))
+        })?;
+        let s = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+    fn u8(&mut self) -> Result<u8, FbModError> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32, FbModError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
+    }
+    fn i32(&mut self) -> Result<i32, FbModError> {
+        Ok(self.u32()? as i32)
+    }
+    fn u64(&mut self) -> Result<u64, FbModError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
+    }
+    fn i64(&mut self) -> Result<i64, FbModError> {
+        Ok(self.u64()? as i64)
+    }
+    fn cstr(&mut self) -> Result<String, FbModError> {
+        let rest = &self.data[self.pos.min(self.data.len())..];
+        let nul = rest
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| FbModError::MalformedPayload(format!("unterminated string at offset {}", self.pos)))?;
+        let s = String::from_utf8_lossy(&rest[..nul]).into_owned();
+        self.pos += nul + 1;
+        Ok(s)
+    }
+    fn count(&mut self, what: &str) -> Result<usize, FbModError> {
+        let n = self.i32()?;
+        // Every counted item takes at least 4 bytes; anything larger than
+        // the rest of the file is a misread, not a real count.
+        if n < 0 || n as usize > (self.data.len() - self.pos) / 4 + 1 {
+            return Err(FbModError::MalformedPayload(format!(
+                "implausible {what} count {n} at offset {}",
+                self.pos - 4
+            )));
         }
-        let Some(rel_end) = data[i..].iter().position(|&b| b == 0) else {
-            break;
-        };
-        let end = i + rel_end;
-        let run = &data[i..end];
-        if run.len() > 3 && run.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
-            if let Ok(s) = std::str::from_utf8(run) {
-                if is_asset_pathish(s) {
-                    out.push((i, s));
-                }
+        Ok(n as usize)
+    }
+}
+
+/// Parses a whole `.fbmod` by its real layout (see module docs).
+pub fn parse_file_bytes(data: &[u8]) -> Result<FbModFile, FbModError> {
+    if !data.starts_with(MAGIC) {
+        return Err(FbModError::InvalidMagic);
+    }
+    let mut r = Reader { data, pos: 0 };
+    if r.u64()? != MOD_MAGIC {
+        return Err(FbModError::MalformedPayload("unexpected bytes after the FROSTY magic".into()));
+    }
+    let version = r.u32()?;
+    if !(1..=5).contains(&version) {
+        return Err(FbModError::MalformedPayload(format!("unsupported .fbmod format version {version}")));
+    }
+    let data_offset = r.i64()?;
+    let data_count = r.i32()?;
+    let profile_len = r.u8()? as usize;
+    let profile = String::from_utf8_lossy(r.take(profile_len)?).into_owned();
+    let game_version = r.i32()?;
+    let detail_count = if version >= 5 { 6 } else { 5 };
+    let details = (0..detail_count).map(|_| r.cstr()).collect::<Result<Vec<_>, _>>()?;
+
+    if data_offset < 0 || data_offset as usize > data.len() || data_count < 0 {
+        return Err(FbModError::MalformedPayload(format!(
+            "data table at {data_offset} with {data_count} entries doesn't fit the file"
+        )));
+    }
+    let data_offset = data_offset as usize;
+    let data_count = data_count as usize;
+    let table_end = data_offset
+        .checked_add(data_count * 16)
+        .filter(|&e| e <= data.len())
+        .ok_or_else(|| FbModError::MalformedPayload("data table runs past the end of the file".into()))?;
+    let resource_data = |index: i32| -> Result<&[u8], FbModError> {
+        let index = usize::try_from(index)
+            .ok()
+            .filter(|&i| i < data_count)
+            .ok_or_else(|| FbModError::MalformedPayload(format!("resource index {index} out of range")))?;
+        let entry = &data[data_offset + index * 16..data_offset + index * 16 + 16];
+        let offset = u64::from_le_bytes(entry[0..8].try_into().expect("8 bytes")) as usize;
+        let size = u64::from_le_bytes(entry[8..16].try_into().expect("8 bytes")) as usize;
+        let start = table_end.checked_add(offset).filter(|&s| s <= data.len());
+        let end = start.and_then(|s| s.checked_add(size)).filter(|&e| e <= data.len());
+        match (start, end) {
+            (Some(s), Some(e)) => Ok(&data[s..e]),
+            _ => Err(FbModError::MalformedPayload(format!("resource {index}'s data runs past the end of the file"))),
+        }
+    };
+
+    let resource_count = r.count("resource")?;
+    let mut assets = Vec::new();
+    for _ in 0..resource_count {
+        let kind_byte = r.u8()?;
+        if kind_byte > 4 {
+            return Err(FbModError::MalformedPayload(format!(
+                "unknown resource type {kind_byte} at offset {}",
+                r.pos - 1
+            )));
+        }
+
+        // BaseModResource.Read
+        let index = r.i32()?;
+        let name = if version > 3 || index != -1 { r.cstr()? } else { String::new() };
+        let mut sha1 = [0u8; 20];
+        let mut size = 0i64;
+        let mut flags = 0u8;
+        let mut handler = 0i32;
+        if index != -1 {
+            sha1.copy_from_slice(r.take(20)?);
+            size = r.i64()?;
+            flags = r.u8()?;
+            handler = r.i32()?;
+            if version >= 3 {
+                r.cstr()?; // userData
             }
         }
-        i = end + 1;
+        let mut added_bundles = Vec::new();
+        if version <= 3 && index != -1 {
+            // Pre-v4 mods also listed the bundles the asset already sat in.
+            let existing = r.count("bundle")?;
+            r.take(existing * 4)?;
+            let n = r.count("bundle")?;
+            for _ in 0..n {
+                added_bundles.push(r.i32()?);
+            }
+        } else if version > 3 {
+            let n = r.count("bundle")?;
+            for _ in 0..n {
+                added_bundles.push(r.i32()?);
+            }
+        }
+
+        let kind = match kind_byte {
+            1 => Some(AssetKind::Ebx),
+            2 => {
+                let res_type = r.u32()?;
+                let res_rid = r.u64()?;
+                let meta_len = r.i32()?;
+                let meta_len = usize::try_from(meta_len)
+                    .map_err(|_| FbModError::MalformedPayload(format!("negative res meta length {meta_len}")))?;
+                let res_meta = r.take(meta_len)?.to_vec();
+                Some(AssetKind::Res { res_type, res_rid, res_meta })
+            }
+            3 => {
+                let range_start = r.u32()?;
+                let range_end = r.u32()?;
+                let logical_offset = r.u32()?;
+                let logical_size = r.u32()?;
+                let h32 = r.i32()?;
+                let first_mip = r.i32()?;
+                let guid = ChunkGuid::parse_str(&name)
+                    .ok_or_else(|| FbModError::MalformedPayload(format!("chunk resource with a non-GUID name '{name}'")))?;
+                Some(AssetKind::Chunk {
+                    guid,
+                    range_start,
+                    range_end,
+                    logical_offset,
+                    logical_size,
+                    h32,
+                    first_mip,
+                    toc_chunk: flags & FLAG_TOC_CHUNK != 0,
+                })
+            }
+            4 => {
+                r.cstr()?; // bundle name
+                r.i32()?; // superbundle hash
+                None
+            }
+            _ => None, // embedded (icon, screenshots)
+        };
+
+        // `index == -1`: listed but not modified (e.g. only added to bundles).
+        let Some(kind) = kind.filter(|_| index != -1) else { continue };
+        let unsupported = if flags & FLAG_ADDED != 0 {
+            Some(Unsupported::AddedAsset)
+        } else if handler != 0 {
+            Some(Unsupported::CustomHandler(handler as u32))
+        } else {
+            None
+        };
+        let block = match unsupported {
+            None => Some(resource_data(index)?.to_vec()),
+            Some(_) => None,
+        };
+        assets.push(PatchedAsset {
+            kind,
+            path: name,
+            sha1,
+            decompressed_size: size.clamp(0, u32::MAX as i64) as u32,
+            block,
+            unsupported,
+            added_bundles,
+        });
     }
-    out
+
+    if r.pos != data_offset {
+        return Err(FbModError::MalformedPayload(format!(
+            "resource list ends at {} but the data table starts at {data_offset}",
+            r.pos
+        )));
+    }
+
+    Ok(FbModFile { version, profile, game_version, details, assets })
 }
 
-/// Parses the affected-asset patch payload out of a `.fbmod` file: for each
-/// asset the mod touches, the SHA1/size of its replacement content and the
-/// raw compressed block holding that content.
-///
-/// This is a different (later, more complete) pass than
-/// [`FbModManifest::asset_paths`], which only recovers the path strings.
-/// The full layout, reverse-engineered and confirmed byte-for-byte against
-/// both a live installed mod and, in this session, two structurally
-/// different real mods (`NitroPower_*.fbmod`, patching `vehicles/tuning/...`
-/// EBX configs, and `Nos_Cheats.fbmod`, patching a mix of `items/...` and
-/// `vehicles/tuning/...` paths) — see `docs/FILE_FORMATS.md` section 6:
-///
-/// - a table of records, one per touched asset, anchored on each asset
-///   path's byte offset (`flag: u8`, `index: u32 LE` *before* the
-///   NUL-terminated path; `sha1: [u8; 20]`, `size: u32 LE` *after* it).
-///   Simple EBX-config mods pad each record to a fixed 38-byte tail (14
-///   zero bytes after `sha1`/`size`), but larger packs that also touch
-///   Chunk-type assets (textures, meshes - identified internally by GUID)
-///   carry extra, variable-length per-record metadata there instead - see
-///   the 2026-09 dated update in `docs/FILE_FORMATS.md` for a real example
-///   (a 45KB tail on the last record of a 9MB+ asset table). This parser
-///   doesn't attempt to decode that extra metadata; see below for how it
-///   locates the directory without needing to;
-/// - immediately after the last record, a directory: 8 zero bytes + an
-///   `icon_len: u64 LE` (duplicating a length recorded earlier in the
-///   file, near the "Icon" label) + one `(cumulativeOffset: u64 LE,
-///   blockTotalSize: u64 LE)` pair per record;
-/// - a content area starting right after the directory: the mod's PNG icon
-///   (`icon_len` bytes), then each record's Oodle block, read at
-///   `content_start + cumulativeOffset`. On simple EBX-only mods
-///   `cumulativeOffset[0] == icon_len` (the first block starts right after
-///   the icon) and blocks are packed back-to-back with no gaps; larger
-///   mods that also touch Chunk-type assets can widen the gap between the
-///   icon and the first block (extra data sits there that isn't
-///   reverse-engineered yet). The one invariant that held on every real
-///   sample seen so far: the entries' `cumulativeOffset`s are
-///   non-decreasing in table order, and the last one ends exactly at EOF.
-///   [`parse_patch_payload_bytes`] uses that to locate the true end of the
-///   (variable-length) last record: it searches forward for the offset
-///   where reading the directory that way lands the final block exactly
-///   on the last byte of the file.
-///
-/// Directory-entry order matches record-table order on small EBX-only mods
-/// (confirmed on `NitroPower_*.fbmod`/`Nos_Cheats.fbmod`), but **not** on
-/// larger, mixed-asset-type ones: on `UNITE Heat 3.5.fbmod` (8623 records)
-/// entries are offset by a constant +344 for 8279 records, and the
-/// remaining 344 entries are much larger multi-page blobs (very likely
-/// Chunk-type asset data) that don't belong to any of the 8623 records at
-/// all by that scheme. So entries are paired to records by content instead
-/// of position: each entry's raw bytes are SHA1-hashed and looked up
-/// against the sha1 every record already declares (confirmed this is what
-/// that field actually is - see [`PatchedAsset::sha1`]'s docs, and the
-/// 2026-09 dated update in `docs/FILE_FORMATS.md`). A record whose sha1
-/// isn't found among any entry gets `block: None` rather than a guess.
+/// Every asset this mod modifies, in file order. See [`PatchedAsset`].
 pub fn parse_patch_payload(path: impl AsRef<Path>) -> Result<Vec<PatchedAsset>, FbModError> {
     let data = fs::read(path)?;
     parse_patch_payload_bytes(&data)
 }
 
 pub fn parse_patch_payload_bytes(data: &[u8]) -> Result<Vec<PatchedAsset>, FbModError> {
-    if !data.starts_with(MAGIC) {
-        return Err(FbModError::InvalidMagic);
-    }
-
-    struct Record {
-        path: String,
-        sha1: [u8; 20],
-        size: u32,
-        nul_end: usize,
-    }
-
-    let occurrences = scan_path_occurrences(data);
-    if occurrences.is_empty() {
-        return Err(FbModError::NoPatchPayload);
-    }
-
-    // Real asset records sit back-to-back with only a handful of header
-    // bytes between them (every real sample seen so far stays well under
-    // this). Large mods carry megabytes of Oodle-compressed block content
-    // and the mod's PNG icon later in the file, which - purely by chance -
-    // can contain byte runs that look like NUL-terminated path strings to
-    // `scan_path_occurrences`. A large jump between consecutive occurrences
-    // means we've walked off the end of the real table into that unrelated
-    // binary content, so stop there rather than treating the false
-    // positives as records.
-    const MAX_INTER_RECORD_GAP: usize = 4096;
-    let mut trimmed = Vec::with_capacity(occurrences.len());
-    trimmed.push(occurrences[0]);
-    for pair in occurrences.windows(2) {
-        let (prev_offset, _) = pair[0];
-        let (offset, _) = pair[1];
-        if offset - prev_offset > MAX_INTER_RECORD_GAP {
-            break;
-        }
-        trimmed.push(pair[1]);
-    }
-
-    let mut records = Vec::with_capacity(trimmed.len());
-    for (offset, path) in trimmed {
-        let nul_end = offset + path.len() + 1;
-        if offset < 5 || nul_end + 24 > data.len() {
-            return Err(FbModError::MalformedPayload(format!(
-                "asset record for '{path}' runs past the start/end of the file"
-            )));
-        }
-        let sha1: [u8; 20] = data[nul_end..nul_end + 20].try_into().unwrap();
-        let size = u32::from_le_bytes(data[nul_end + 20..nul_end + 24].try_into().unwrap());
-        records.push(Record {
-            path: path.to_string(),
-            sha1,
-            size,
-            nul_end,
-        });
-    }
-
-    let n = records.len();
-    let dir_size = 16 + n * 16;
-
-    // The last record's trailing metadata isn't a fixed size (see the
-    // module docs above), so search forward from the smallest possible
-    // suffix (just sha1+size, no padding) for the offset where the
-    // directory's `n` entries are all in-bounds, non-decreasing in
-    // `cumulativeOffset` (they're written in table order), and the last
-    // one ends exactly at EOF - real mods carrying only EBX-config assets
-    // pack the content area tightly against EOF with no gap, and larger
-    // mods that also touch Chunk-type assets (textures/meshes) can widen
-    // the gap between the icon and the first Oodle block (extra
-    // unidentified metadata sits there - not yet reverse-engineered, see
-    // docs/FILE_FORMATS.md), so an exact end-of-file match is the only
-    // invariant reliable enough to anchor on here.
-    const MAX_SUFFIX_SEARCH: usize = 1 << 20;
-    let last_nul_end = records[n - 1].nul_end;
-    let mut located = None;
-    for suffix in 24..=MAX_SUFFIX_SEARCH {
-        let table_end = last_nul_end + suffix;
-        if table_end + dir_size > data.len() {
-            break;
-        }
-        let content_start = table_end + 16 + n * 16;
-        let mut pos = table_end + 16;
-        let mut entries = Vec::with_capacity(n);
-        let mut prev_cumulative_offset = 0usize;
-        let mut max_end = 0usize;
-        let mut valid = true;
-        for i in 0..n {
-            let cumulative_offset = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap()) as usize;
-            let block_total_size =
-                u64::from_le_bytes(data[pos + 8..pos + 16].try_into().unwrap()) as usize;
-            if i > 0 && cumulative_offset < prev_cumulative_offset {
-                valid = false;
-                break;
-            }
-            prev_cumulative_offset = cumulative_offset;
-            let Some(block_end) = content_start
-                .checked_add(cumulative_offset)
-                .and_then(|v| v.checked_add(block_total_size))
-            else {
-                valid = false;
-                break;
-            };
-            if block_end > data.len() {
-                valid = false;
-                break;
-            }
-            max_end = max_end.max(block_end);
-            entries.push((cumulative_offset, block_total_size));
-            pos += 16;
-        }
-        if valid && max_end == data.len() {
-            located = Some((content_start, entries));
-            break;
-        }
-    }
-    let (content_start, entries) = located.ok_or_else(|| {
-        FbModError::MalformedPayload(
-            "couldn't locate the block directory - unrecognized record layout".to_string(),
-        )
-    })?;
-
-    // Directory-entry order does not reliably match record-table order (see
-    // `PatchedAsset::block`'s docs) - so pair each entry with its owning
-    // record by content hash instead of position: hash every entry's raw
-    // bytes and look it up against the sha1 each record already declares.
-    let mut by_sha1: HashMap<[u8; 20], Vec<u8>> = HashMap::with_capacity(entries.len());
-    for (cumulative_offset, block_total_size) in entries {
-        let block_start = content_start + cumulative_offset;
-        let block_end = block_start + block_total_size;
-        if block_end > data.len() {
-            return Err(FbModError::MalformedPayload(
-                "a block directory entry runs past end of file".to_string(),
-            ));
-        }
-        let block = data[block_start..block_end].to_vec();
-        let mut hasher = Sha1::new();
-        hasher.update(&block);
-        let digest: [u8; 20] = hasher.finalize().into();
-        by_sha1.insert(digest, block);
-    }
-
-    // On larger, mixed-asset-type mods, some records' blocks aren't
-    // reachable through the directory at all: they sit in a second,
-    // un-indexed run of back-to-back Oodle blocks (no `(cumulativeOffset,
-    // size)` entries of their own) ahead of `content_start` - see
-    // `recover_orphan_blocks`'s docs and `docs/FILE_FORMATS.md`'s later
-    // 2026-09-13 update for how this was found (on `UNITE Heat
-    // 3.5.fbmod`, all 344 of its previously-unresolved records this way).
-    let still_wanted: HashSet<[u8; 20]> = records
-        .iter()
-        .map(|r| r.sha1)
-        .filter(|sha1| !by_sha1.contains_key(sha1))
-        .collect();
-    if !still_wanted.is_empty() {
-        by_sha1.extend(recover_orphan_blocks(data, content_start, &still_wanted));
-    }
-
-    let assets = records
-        .into_iter()
-        .map(|record| PatchedAsset {
-            block: by_sha1.get(&record.sha1).cloned(),
-            path: record.path,
-            sha1: record.sha1,
-            decompressed_size: record.size,
-        })
-        .collect();
-    Ok(assets)
-}
-
-/// Recovers content blocks for records whose declared `sha1` isn't among
-/// the main directory's entries, by scanning the rest of the file for
-/// Oodle block headers directly and hashing each candidate the same way
-/// `parse_patch_payload_bytes` hashes directory entries. Confirmed on
-/// `UNITE Heat 3.5.fbmod` (8623 records): the main, `(cumulativeOffset,
-/// size)`-directoried content region only covers 8279 of them - the
-/// other 344 sit in a second, un-indexed run of back-to-back Oodle
-/// blocks (same 8-byte header format, no directory of their own)
-/// immediately *before* that region, ending exactly where it begins.
-/// Scanning by content instead of assuming that exact layout is more
-/// robust to mods shaped slightly differently and matches this format's
-/// established "pair by hash, not position" approach (see
-/// `PatchedAsset::block`'s docs).
-///
-/// `search_from` should be `content_start` (right after the main record
-/// table and directory) so record-table bytes can't be
-/// misinterpreted as block data. Only real Oodle-Kraken headers
-/// (`compression_type == OodleKraken`, `check4bit == 0x7`, matching every
-/// genuine block seen in this format so far) are treated as candidates,
-/// which keeps the false-positive rate low enough (~1 in 4096 random
-/// byte positions) that a linear byte-by-byte scan stays cheap even
-/// across a multi-megabyte range - only real header-shaped candidates
-/// get hashed.
-fn recover_orphan_blocks(
-    data: &[u8],
-    search_from: usize,
-    wanted: &HashSet<[u8; 20]>,
-) -> HashMap<[u8; 20], Vec<u8>> {
-    let mut found = HashMap::new();
-    let mut remaining = wanted.clone();
-    if remaining.is_empty() || data.len() < 8 {
-        return found;
-    }
-    let last_start = data.len() - 8;
-    for p in search_from..=last_start {
-        if remaining.is_empty() {
-            break;
-        }
-        let header_bytes: [u8; 8] = data[p..p + 8].try_into().unwrap();
-        let header = OodleBlockHeader::parse(&header_bytes);
-        if header.compression_type != CompressionType::OodleKraken || header.check4bit != 0x7 {
-            continue;
-        }
-        let buffer_size = header.buffer_size as usize;
-        if buffer_size == 0 {
-            continue;
-        }
-        let Some(block_end) = p.checked_add(8).and_then(|v| v.checked_add(buffer_size)) else {
-            continue;
-        };
-        if block_end > data.len() {
-            continue;
-        }
-        let block = &data[p..block_end];
-        let mut hasher = Sha1::new();
-        hasher.update(block);
-        let digest: [u8; 20] = hasher.finalize().into();
-        if remaining.remove(&digest) {
-            found.insert(digest, block.to_vec());
-        }
-    }
-    found
+    Ok(parse_file_bytes(data)?.assets)
 }
 
 #[cfg(test)]
@@ -633,217 +601,244 @@ mod tests {
         assert_eq!(manifest.asset_paths, paths);
     }
 
-    /// Builds a synthetic `.fbmod` matching the fully reverse-engineered
-    /// patch-payload layout: magic + minimal metadata + a fixed-layout
-    /// asset-record table + block directory + (icon, then N Oodle blocks)
-    /// content area. Each "asset" gets a trivial single-Oodle-block payload
-    /// via `crate::superbundle::OodleBlockHeader`, matching the real format
-    /// used both in `.cas` files and inside `.fbmod` (see module docs).
-    fn synthetic_fbmod_with_payload(assets: &[(&str, u32, &[u8])], icon: &[u8]) -> Vec<u8> {
-        use crate::superbundle::{CompressionType, OodleBlockHeader};
+    /// One resource for [`synthetic_structured_fbmod`].
+    struct TestResource<'a> {
+        kind: u8,
+        name: &'a str,
+        flags: u8,
+        handler: i32,
+        size: i64,
+        data: Option<&'a [u8]>,
+        extra: Vec<u8>,
+    }
 
-        let mut data = Vec::new();
-        data.extend_from_slice(MAGIC);
-        for s in ["Some Mod", "hex", "Gameplay", "1.0.0", "a test mod"] {
-            data.extend_from_slice(s.as_bytes());
-            data.push(0);
+    /// Builds a `.fbmod` in Frosty's real layout (module docs).
+    fn synthetic_structured_fbmod(version: u32, resources: &[TestResource]) -> Vec<u8> {
+        use sha1::{Digest, Sha1};
+        let mut body = Vec::new();
+        body.push(16);
+        body.extend_from_slice(b"NeedForSpeedHeat");
+        body.extend_from_slice(&1698353i32.to_le_bytes());
+        let details = if version >= 5 { 6 } else { 5 };
+        for s in ["Title", "Author", "Category", "1.0", "Description", "https://example"].iter().take(details) {
+            body.extend_from_slice(s.as_bytes());
+            body.push(0);
         }
-
-        // Build each asset's on-disk Oodle block up front: the directory's
-        // cumulative offsets need them, and so does the record table below -
-        // a record's `sha1` field is the sha1 of this whole block (header +
-        // compressed payload), not of the decompressed content (see
-        // `PatchedAsset::sha1`'s docs).
-        let blocks: Vec<Vec<u8>> = assets
-            .iter()
-            .map(|(_, size, compressed)| {
-                let header = OodleBlockHeader {
-                    flags: 0,
-                    decompressed_size: *size,
-                    compression_type: CompressionType::OodleKraken,
-                    check4bit: 0x7,
-                    buffer_size: compressed.len() as u32,
-                };
-                let mut block = header.to_bytes().to_vec();
-                block.extend_from_slice(compressed);
-                block
-            })
-            .collect();
-
-        // Asset-record table.
-        for (i, ((path, size, _), block)) in assets.iter().zip(&blocks).enumerate() {
-            data.push(0x01); // flag
-            data.extend_from_slice(&((i + 1) as u32).to_le_bytes()); // index
-            data.extend_from_slice(path.as_bytes());
-            data.push(0);
-            let mut hasher = Sha1::new();
-            hasher.update(block);
-            let sha1: [u8; 20] = hasher.finalize().into();
-            data.extend_from_slice(&sha1);
-            data.extend_from_slice(&size.to_le_bytes());
-            data.extend(std::iter::repeat_n(0u8, 14));
+        body.extend_from_slice(&(resources.len() as i32).to_le_bytes());
+        let mut blobs: Vec<&[u8]> = Vec::new();
+        for res in resources {
+            body.push(res.kind);
+            let index = match res.data {
+                Some(d) => {
+                    blobs.push(d);
+                    blobs.len() as i32 - 1
+                }
+                None => -1,
+            };
+            body.extend_from_slice(&index.to_le_bytes());
+            body.extend_from_slice(res.name.as_bytes());
+            body.push(0);
+            if let Some(d) = res.data {
+                let sha1: [u8; 20] = Sha1::digest(d).into();
+                body.extend_from_slice(&sha1);
+                body.extend_from_slice(&res.size.to_le_bytes());
+                body.push(res.flags);
+                body.extend_from_slice(&res.handler.to_le_bytes());
+                body.extend_from_slice(b"\0"); // userData
+            }
+            body.extend_from_slice(&0i32.to_le_bytes()); // bundlesToAdd
+            body.extend_from_slice(&res.extra);
         }
-
-        // Directory: 8 zero bytes + icon_len + N * (cumulativeOffset, blockTotalSize).
-        data.extend(std::iter::repeat_n(0u8, 8));
-        data.extend_from_slice(&(icon.len() as u64).to_le_bytes());
-        let mut cumulative = icon.len() as u64;
-        for block in &blocks {
-            data.extend_from_slice(&cumulative.to_le_bytes());
-            data.extend_from_slice(&(block.len() as u64).to_le_bytes());
-            cumulative += block.len() as u64;
+        let header_len = 8 + 4 + 8 + 4;
+        let data_offset = header_len + body.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"FROSTY\0\x01");
+        out.extend_from_slice(&version.to_le_bytes());
+        out.extend_from_slice(&(data_offset as i64).to_le_bytes());
+        out.extend_from_slice(&(blobs.len() as i32).to_le_bytes());
+        out.extend_from_slice(&body);
+        let mut offset = 0u64;
+        for b in &blobs {
+            out.extend_from_slice(&offset.to_le_bytes());
+            out.extend_from_slice(&(b.len() as u64).to_le_bytes());
+            offset += b.len() as u64;
         }
-
-        // Content area: icon, then blocks back-to-back.
-        data.extend_from_slice(icon);
-        for block in &blocks {
-            data.extend_from_slice(block);
+        for b in &blobs {
+            out.extend_from_slice(b);
         }
+        out
+    }
 
-        data
+    fn res_extra(res_type: u32, rid: u64, meta: &[u8]) -> Vec<u8> {
+        let mut v = res_type.to_le_bytes().to_vec();
+        v.extend_from_slice(&rid.to_le_bytes());
+        v.extend_from_slice(&(meta.len() as i32).to_le_bytes());
+        v.extend_from_slice(meta);
+        v
+    }
+
+    fn chunk_extra(fields: [u32; 4], h32: i32, first_mip: i32) -> Vec<u8> {
+        let mut v: Vec<u8> = fields.iter().flat_map(|f| f.to_le_bytes()).collect();
+        v.extend_from_slice(&h32.to_le_bytes());
+        v.extend_from_slice(&first_mip.to_le_bytes());
+        v
+    }
+
+    fn sample_resources() -> Vec<TestResource<'static>> {
+        vec![
+            TestResource { kind: 0, name: "Icon", flags: 0, handler: 0, size: 3, data: Some(b"png"), extra: vec![] },
+            TestResource { kind: 1, name: "ui/a", flags: 0, handler: 0, size: 100, data: Some(b"ebx-block"), extra: vec![] },
+            TestResource {
+                kind: 2,
+                name: "ui/a",
+                flags: 0,
+                handler: 0,
+                size: 132,
+                data: Some(b"res-block"),
+                extra: res_extra(0x6bde20ba, 0x55dc, &[0x0c, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            },
+            TestResource {
+                kind: 3,
+                name: "4cf81925-2943-072a-eb81-087e340239f5",
+                flags: FLAG_TOC_CHUNK,
+                handler: 0,
+                size: 0,
+                data: Some(b"chunk-block"),
+                extra: chunk_extra([0, 476, 0, 4096], 7, 0),
+            },
+            TestResource { kind: 1, name: "ui/new", flags: FLAG_ADDED, handler: 0, size: 5, data: Some(b"x"), extra: vec![] },
+            TestResource {
+                kind: 1,
+                name: "localization/textdbs/en_us",
+                flags: 0,
+                handler: 0xdecff314u32 as i32,
+                size: 2088,
+                data: Some(b"merge-input"),
+                extra: vec![],
+            },
+            TestResource { kind: 1, name: "ui/listed_only", flags: 0, handler: 0, size: 0, data: None, extra: vec![] },
+            TestResource {
+                kind: 4,
+                name: "",
+                flags: 0,
+                handler: 0,
+                size: 0,
+                data: None,
+                extra: b"win32/some_bundle\0\x01\x02\x03\x04".to_vec(),
+            },
+        ]
     }
 
     #[test]
-    fn parses_patch_payload_with_multiple_assets() {
-        let icon = [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xAB, 0xCD];
-        let assets = [
-            ("vehicles/tuning/nos_a_config", 1568u32, &[1u8, 2, 3, 4, 5][..]),
-            ("vehicles/tuning/nos_b_config", 1568u32, &[6u8, 7, 8][..]),
-        ];
-        let data = synthetic_fbmod_with_payload(&assets, &icon);
+    fn parses_every_resource_kind_by_the_real_layout() {
+        for version in [4, 5] {
+            let data = synthetic_structured_fbmod(version, &sample_resources());
+            let file = parse_file_bytes(&data).unwrap_or_else(|e| panic!("v{version}: {e}"));
+            assert_eq!(file.profile, "NeedForSpeedHeat");
+            assert_eq!(file.details.len(), if version >= 5 { 6 } else { 5 });
+            let a = &file.assets;
+            assert_eq!(a.len(), 5, "icon, bundle and unmodified resources aren't assets");
 
-        let patched = parse_patch_payload_bytes(&data).unwrap();
-        assert_eq!(patched.len(), 2);
-        assert_eq!(patched[0].path, "vehicles/tuning/nos_a_config");
-        assert_eq!(patched[0].decompressed_size, 1568);
-        assert_eq!(patched[1].path, "vehicles/tuning/nos_b_config");
+            assert_eq!((a[0].kind.clone(), a[0].path.as_str()), (AssetKind::Ebx, "ui/a"));
+            assert_eq!(a[0].block.as_deref(), Some(&b"ebx-block"[..]));
+            assert_eq!(a[0].decompressed_size, 100);
+            let sha: [u8; 20] = {
+                use sha1::{Digest, Sha1};
+                Sha1::digest(b"ebx-block").into()
+            };
+            assert_eq!(a[0].sha1, sha);
 
-        // Each recovered block must itself parse as a valid Oodle block
-        // header matching the declared decompressed size.
-        for (asset, (_, size, compressed)) in patched.iter().zip(assets.iter()) {
-            let block = asset.block.as_ref().expect("block resolved by sha1");
-            let header_bytes: [u8; 8] = block[0..8].try_into().unwrap();
-            let header = crate::superbundle::OodleBlockHeader::parse(&header_bytes);
-            assert_eq!(header.decompressed_size, *size);
-            assert_eq!(header.check4bit, 0x7);
-            assert_eq!(&block[8..], *compressed);
+            match &a[1].kind {
+                AssetKind::Res { res_type, res_rid, res_meta } => {
+                    assert_eq!((*res_type, *res_rid, res_meta.len()), (0x6bde20ba, 0x55dc, 16));
+                    assert_eq!(res_meta[4], 1);
+                }
+                other => panic!("expected res, got {other:?}"),
+            }
+            assert_eq!(a[1].block.as_deref(), Some(&b"res-block"[..]));
+
+            match &a[2].kind {
+                AssetKind::Chunk { guid, range_end, logical_size, h32, toc_chunk, .. } => {
+                    assert_eq!(guid.to_string(), "4cf81925-2943-072a-eb81-087e340239f5");
+                    assert_eq!((*range_end, *logical_size, *h32, *toc_chunk), (476, 4096, 7, true));
+                }
+                other => panic!("expected chunk, got {other:?}"),
+            }
+
+            assert_eq!(a[3].unsupported, Some(Unsupported::AddedAsset));
+            assert_eq!(a[3].block, None);
+            assert_eq!(a[4].unsupported, Some(Unsupported::CustomHandler(0xdecff314)));
+            assert_eq!(a[4].block, None);
         }
     }
 
-    /// Regression test for a real 96MB community pack
-    /// (`UNITE Heat 3.5.fbmod`) that broke the original fixed-38-byte-tail
-    /// assumption: most of its 8623 touched assets are plain EBX configs,
-    /// but it also patches Chunk-type assets (textures/meshes, identified
-    /// by GUID) whose records carry extra, variable-length metadata -
-    /// including one record with a ~45KB tail right before the block
-    /// directory. See the module docs above and the 2026-09 dated update in
-    /// `docs/FILE_FORMATS.md` for how the parser locates the directory
-    /// without needing to decode that extra metadata.
-    ///
-    /// Directory-entry order does not match record-table order here (see
-    /// `PatchedAsset::block`'s docs), so blocks are paired to records by
-    /// sha1 instead of position. That resolves 8279 of the 8623 records;
-    /// the remaining 344 (much larger, multi-page blobs that don't hash to
-    /// any of the 8623 declared sha1s - very likely the Chunk-type assets)
-    /// stay `block: None` rather than getting a guessed pairing. See
-    /// docs/FILE_FORMATS.md for what's still open before those 344 can be
-    /// installed too.
     #[test]
-    #[ignore = "requires a real .fbmod sample file; run manually with `cargo test -- --ignored`"]
-    fn real_large_multi_asset_type_fbmod_locates_directory_without_fixed_suffix_assumption() {
-        let path = "/home/daelon4ik/Загрузки/UNITE Heat Online Pack-37-3-5-1755965922/UNITE Heat 3.5 Online Pack/UNITE Heat 3.5.fbmod";
-        let data = std::fs::read(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
-        let assets = parse_patch_payload_bytes(&data).unwrap_or_else(|e| panic!("parse {path}: {e}"));
-
-        assert_eq!(assets.len(), 8623);
+    fn manifest_lists_each_modified_asset_once() {
+        let data = synthetic_structured_fbmod(5, &sample_resources());
+        let m = parse_bytes(&data).unwrap();
+        assert_eq!(m.name.as_deref(), Some("Title"));
         assert_eq!(
-            assets[0].path,
-            "gameplay/rewards/scoring_speedtrapactivitiesbaseheat_gold"
+            m.asset_paths,
+            ["ui/a", "4cf81925-2943-072a-eb81-087e340239f5", "ui/new", "localization/textdbs/en_us"]
         );
-        assert_eq!(
-            assets[assets.len() - 1].path,
-            "vehicles/customization/swatches/_recategorizeddecals/d_logotype_tintable_05/aatomotion_aatomotion_m"
-        );
-
-        let resolved = assets.iter().filter(|a| a.block.is_some()).count();
-        // Was 8279/344 before `recover_orphan_blocks` (see its docs and
-        // `docs/FILE_FORMATS.md`'s later 2026-09-13 update): 343 of the
-        // 344 originally-unresolved records turned out to have their
-        // block in a second, undirected run of back-to-back Oodle blocks
-        // ahead of the main directory's content, not reachable through
-        // `(cumulativeOffset, size)` entries at all. The one still
-        // unresolved (`localization/textdbs/en_us`) has a non-standard
-        // record tail and wasn't found as a Kraken block anywhere in the
-        // file by exhaustive search - cause still open.
-        assert_eq!(resolved, 8622, "sha1-resolved block count");
-        assert_eq!(assets.len() - resolved, 1, "unresolved block count");
-        let still_unresolved: Vec<&str> = assets
-            .iter()
-            .filter(|a| a.block.is_none())
-            .map(|a| a.path.as_str())
-            .collect();
-        assert_eq!(still_unresolved, vec!["localization/textdbs/en_us"]);
     }
 
     #[test]
-    fn rejects_patch_payload_without_any_asset_paths() {
-        let mut data = Vec::new();
-        data.extend_from_slice(MAGIC);
-        data.extend_from_slice(b"nothing pathlike here\0");
-        let err = parse_patch_payload_bytes(&data).unwrap_err();
-        assert!(matches!(err, FbModError::NoPatchPayload));
+    fn rejects_a_resource_list_that_does_not_end_at_the_data_table() {
+        let mut data = synthetic_structured_fbmod(5, &sample_resources());
+        // Shift dataOffset by one: the resource list now "ends" early.
+        let off = i64::from_le_bytes(data[12..20].try_into().unwrap()) + 1;
+        data[12..20].copy_from_slice(&off.to_le_bytes());
+        assert!(matches!(parse_file_bytes(&data), Err(FbModError::MalformedPayload(_))));
     }
 
-    /// Validates the payload parser against real `.fbmod` files on this
-    /// machine (not available in CI / other checkouts - hence `#[ignore]`).
-    /// Covers two structurally different real mods per the open TODO in
-    /// `docs/FILE_FORMATS.md` ("подтвердить гипотезу... на моде другого
-    /// типа"): `NitroPower_2x` (31 `vehicles/tuning/...` EBX configs) and
-    /// `Nos_Cheats` (8 assets mixing `items/...` and `vehicles/tuning/...`
-    /// paths). For both: every recovered block's Oodle header must report
-    /// the declared decompressed size, and the last block must end exactly
-    /// at EOF (both confirmed by the throwaway research script that
-    /// preceded this port).
+    /// Every real mod on the dev machine parses by the real layout, with
+    /// the resource list ending exactly at the data table.
     #[test]
-    #[ignore = "requires real .fbmod sample files; run manually with `cargo test -- --ignored`"]
-    fn real_fbmod_files_patch_payload_matches_documented_findings() {
-        use crate::superbundle::OodleBlockHeader;
-
-        let cases: [(&str, usize, &str); 2] = [
-            (
-                "/home/daelon4ik/Загрузки/FrostyModManager (2)/Mods/NeedForSpeedHeat/NitroPower_2x.fbmod",
-                31,
-                "vehicles/tuning/performanceupgrades/nos/nos_6_power_config",
-            ),
-            (
-                "/home/daelon4ik/Загрузки/NOS Cheats-20-1-2-1742486182/Nos_Cheats.fbmod",
-                8,
-                "items/performanceitems/nositems/nos_3_oneshot",
-            ),
+    #[ignore = "requires the real .fbmod files on the dev machine"]
+    fn real_fbmod_files_parse_by_the_real_layout() {
+        let dirs = [
+            "/home/daelon4ik/Загрузки/NeedForSpeedHeat",
+            "/home/daelon4ik/Загрузки/UNITE Heat 3.5 Online Pack",
+            "/home/daelon4ik/Загрузки/NitroPowerMultipliers 728 1 2026-07-06T07-56Z psXnKKdNU/mods",
+            "/home/daelon4ik/Загрузки/NOS Cheats-20-1-2-1742486182",
         ];
-
-        for (path, expected_count, first_path) in cases {
-            let data = std::fs::read(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
-            let assets = parse_patch_payload_bytes(&data).unwrap_or_else(|e| panic!("parse {path}: {e}"));
-            assert_eq!(assets.len(), expected_count, "asset count for {path}");
-            assert_eq!(assets[0].path, first_path, "first asset path for {path}");
-
-            for asset in &assets {
-                let block = asset
-                    .block
-                    .as_ref()
-                    .unwrap_or_else(|| panic!("block unresolved for {} in {path}", asset.path));
-                let header_bytes: [u8; 8] = block[0..8].try_into().unwrap();
-                let header = OodleBlockHeader::parse(&header_bytes);
-                assert_eq!(
-                    header.decompressed_size, asset.decompressed_size,
-                    "block header decompressed_size mismatch for {} in {path}",
-                    asset.path
-                );
-                assert_eq!(header.check4bit, 0x7, "check4bit for {} in {path}", asset.path);
-                assert_eq!(block.len() as u32, 8 + header.buffer_size);
+        let mut parsed = 0;
+        for dir in dirs {
+            for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{dir}: {e}")) {
+                let path = entry.unwrap().path();
+                if path.extension().is_none_or(|e| e != "fbmod") {
+                    continue;
+                }
+                let data = std::fs::read(&path).unwrap();
+                let file = parse_file_bytes(&data).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                assert!(!file.assets.is_empty(), "{}", path.display());
+                for a in &file.assets {
+                    if let Some(block) = &a.block {
+                        use sha1::{Digest, Sha1};
+                        let sha: [u8; 20] = Sha1::digest(block).into();
+                        assert_eq!(sha, a.sha1, "{} in {}", a.path, path.display());
+                    }
+                }
+                parsed += 1;
             }
         }
+        assert!(parsed >= 20, "only {parsed} files found");
+    }
+
+    /// The counts behind the 2026-12-12 black-screen investigation.
+    #[test]
+    #[ignore = "requires the real UNITE Heat 3.5.fbmod"]
+    fn real_unite_heat_resource_counts() {
+        let path = "/home/daelon4ik/Загрузки/UNITE Heat 3.5 Online Pack/UNITE Heat 3.5.fbmod";
+        let assets = parse_patch_payload(path).unwrap();
+        let count = |label: &str| assets.iter().filter(|a| a.kind.label() == label).count();
+        assert_eq!((count("ebx"), count("res"), count("chunk")), (8338, 285, 381));
+        let unsupported: Vec<_> = assets.iter().filter(|a| a.unsupported.is_some()).map(|a| a.path.as_str()).collect();
+        assert_eq!(unsupported, ["localization/textdbs/en_us", "ui/textures/brands/vehicle_brand_bmwnew"]);
+        let logo: Vec<_> = assets.iter().filter(|a| a.path == "ui/textures/common/nfs_save_icon_logo").collect();
+        assert_eq!(logo.len(), 1);
+        assert!(matches!(logo[0].kind, AssetKind::Res { .. }));
     }
 
     #[test]

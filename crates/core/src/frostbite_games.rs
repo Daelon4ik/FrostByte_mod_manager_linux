@@ -46,11 +46,19 @@ pub fn is_known_frostbite_app_id(app_id: &str) -> bool {
 /// reverse-engineered and verified on NFS Heat only — other Frostbite games
 /// are listed by [`filter_frostbite_games`] but can't have mods applied yet
 /// (see `docs/ROADMAP.md`, Фаза 3).
-const INSTALL_SUPPORTED_APP_IDS: &[&str] = &["1222680"];
+///
+/// Paired with the game's main executable's file name — what Wine keys
+/// per-app settings by (see [`crate::proton`]).
+const INSTALL_SUPPORTED: &[(&str, &str)] = &[("1222680", "NeedForSpeedHeat.exe")];
 
 /// Whether [`crate::install`] supports this game.
 pub fn is_install_supported(app_id: &str) -> bool {
-    INSTALL_SUPPORTED_APP_IDS.contains(&app_id)
+    INSTALL_SUPPORTED.iter().any(|(id, _)| *id == app_id)
+}
+
+/// File name of the main executable of an install-supported game.
+pub fn main_executable(app_id: &str) -> Option<&'static str> {
+    INSTALL_SUPPORTED.iter().find(|(id, _)| *id == app_id).map(|(_, exe)| *exe)
 }
 
 /// Keeps only the games in `games` whose `app_id` is a known Frostbite game.

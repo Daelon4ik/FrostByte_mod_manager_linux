@@ -5,5 +5,6 @@ pub mod frostbite_games;
 pub mod install;
 pub mod launch;
 pub mod profile;
+pub mod proton;
 pub mod steam;
 pub mod superbundle;

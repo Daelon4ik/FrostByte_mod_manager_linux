@@ -10,7 +10,7 @@ use modmgr_core::applied::{self, AppliedState, LayerStatus};
 use modmgr_core::install::InstallProgress;
 use modmgr_core::profile::{GameRef, ModEntry, Profile};
 use modmgr_core::steam::SteamGame;
-use modmgr_core::{fbmod, frostbite_games, launch};
+use modmgr_core::{fbmod, frostbite_games, launch, proton};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
@@ -81,6 +81,9 @@ fn launch_game(app_id: String, game_path: String, with_mods: bool) -> CmdResult<
     }
     if with_mods && applied::layer_status(root) == LayerStatus::None {
         return Err("мод-слой не создан — сначала примените профиль".into());
+    }
+    if with_mods {
+        proton::ensure_signature_bypass(root, &app_id).map_err(err)?;
     }
     launch::launch_via_steam(&app_id, with_mods).map_err(err)
 }

@@ -240,6 +240,14 @@ fn launch(profile_path: &Path, vanilla: bool) -> anyhow::Result<()> {
     } else {
         apply_profile(profile_path, false)?
     };
+    if !vanilla {
+        let game = profile.game.path.as_path();
+        if modmgr_core::proton::ensure_signature_bypass(game, &profile.game.id)?
+            == modmgr_core::proton::BypassOutcome::Added
+        {
+            println!("Enabled the CryptBase.dll override in the game's Proton prefix");
+        }
+    }
     modmgr_core::launch::launch_via_steam(&profile.game.id, !vanilla)?;
     println!(
         "Launching Steam app {}{}",

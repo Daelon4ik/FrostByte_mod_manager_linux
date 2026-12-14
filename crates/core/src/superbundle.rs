@@ -21,6 +21,71 @@ use std::fmt;
 pub const TOC_HEADER_SIZE: usize = 0x22C;
 const TOC_MAGIC: [u8; 4] = [0x00, 0xD1, 0xCE, 0x01];
 
+/// A chunk's id. Stored in the order its text form is written
+/// (`4cf81925-2943-072a-eb81-087e340239f5` → `4c f8 19 25 29 43 …`), which
+/// is also how a `BinaryBundle`'s chunk table stores it. Other places use
+/// other orders, all confirmed on this game's files (`docs/FILE_FORMATS.md`,
+/// 2026-12-12 update):
+/// - a `.toc` chunk table stores [`Self::to_toc_bytes`] (the .NET
+///   `Guid.ToByteArray()` order, reversed), and its hash map hashes
+///   [`Self::to_dotnet_bytes`];
+/// - a texture header (res) references its chunk in .NET order;
+/// - a `.fbmod` names a chunk resource by its text form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ChunkGuid(pub [u8; 16]);
+
+impl ChunkGuid {
+    /// Parses `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` (case-insensitive).
+    pub fn parse_str(s: &str) -> Option<Self> {
+        let hex: Vec<u8> = s.bytes().filter(|&b| b != b'-').collect();
+        if hex.len() != 32 || s.len() != 36 {
+            return None;
+        }
+        let mut out = [0u8; 16];
+        for (i, pair) in hex.chunks(2).enumerate() {
+            let text = std::str::from_utf8(pair).ok()?;
+            out[i] = u8::from_str_radix(text, 16).ok()?;
+        }
+        Some(ChunkGuid(out))
+    }
+
+    /// .NET `Guid.ToByteArray()` order: the first three groups byte-swapped.
+    pub fn to_dotnet_bytes(self) -> [u8; 16] {
+        let b = self.0;
+        [
+            b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+        ]
+    }
+
+    /// The order a `.toc` chunk table stores ids in.
+    pub fn to_toc_bytes(self) -> [u8; 16] {
+        let mut b = self.to_dotnet_bytes();
+        b.reverse();
+        b
+    }
+
+    /// Inverse of [`Self::to_toc_bytes`].
+    pub fn from_toc_bytes(bytes: &[u8; 16]) -> Self {
+        let mut dotnet = *bytes;
+        dotnet.reverse();
+        let d = dotnet;
+        ChunkGuid([
+            d[3], d[2], d[1], d[0], d[5], d[4], d[7], d[6], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15],
+        ])
+    }
+}
+
+impl fmt::Display for ChunkGuid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let b = &self.0;
+        write!(
+            f,
+            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+        )
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SuperbundleError {
     #[error("not a .toc file (missing 00 D1 CE 01 magic)")]
@@ -153,6 +218,35 @@ pub struct AssetMeta {
     pub original_size: u32,
 }
 
+/// One entry of a bundle's chunk table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BundleChunk {
+    pub guid: ChunkGuid,
+    pub logical_offset: u32,
+    pub logical_size: u32,
+}
+
+/// Which asset of a bundle an entry is. Ebx and res are separate
+/// namespaces: a texture is an ebx *and* a res of the same name, and
+/// treating the two as one repointed the ebx at the res's bytes — the
+/// black-screen hang of 2026-12-12 (`docs/FILE_FORMATS.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum AssetKey {
+    Ebx(String),
+    Res(String),
+    Chunk(ChunkGuid),
+}
+
+impl fmt::Display for AssetKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AssetKey::Ebx(name) => write!(f, "{name} (ebx)"),
+            AssetKey::Res(name) => write!(f, "{name} (res)"),
+            AssetKey::Chunk(guid) => write!(f, "{guid} (chunk)"),
+        }
+    }
+}
+
 /// The parsed `BinaryBundle` (list of ebx/res/chunk assets) at a given
 /// bundle offset within an `.sb` file. `.sb` files are read raw (no
 /// `TOC_HEADER_SIZE` skip, no deobfuscation) — `bundle_offset` is absolute
@@ -161,6 +255,7 @@ pub struct AssetMeta {
 pub struct BinaryBundle {
     pub ebx: Vec<AssetMeta>,
     pub res: Vec<AssetMeta>,
+    pub chunks: Vec<BundleChunk>,
     pub total_count: usize,
     location_offset: u64,
     data_offset: u64,
@@ -171,6 +266,14 @@ pub struct BinaryBundle {
     /// `rebuild_patched` to edit it in place.
     ebx_table_offset: usize,
     res_table_offset: usize,
+    /// Absolute offsets of the res-only arrays that follow the name
+    /// tables: `u32 resType[res]`, `u8 resMeta[res][16]`, `u64 resRid[res]`,
+    /// then the chunk table (`guid[16], u32 logicalOffset, u32
+    /// logicalSize` per chunk) — the order Frosty's `WriteBundle` uses.
+    res_type_offset: usize,
+    res_meta_offset: usize,
+    res_rid_offset: usize,
+    chunk_table_offset: usize,
     /// Absolute offset of the bundle meta's `totalCount × 20` SHA-1 table,
     /// when this bundle has one (`magic == Standard`). Each entry is the
     /// hash of that asset's whole on-disk `cas` block — the 8-byte Oodle
@@ -198,6 +301,7 @@ impl BinaryBundle {
         let total = u32be(sb, base + 0x08) as usize;
         let ebx_count = i32be(sb, base + 0x0C).max(0) as usize;
         let res_count = i32be(sb, base + 0x10).max(0) as usize;
+        let chunk_count = i32be(sb, base + 0x14).max(0) as usize;
         let strings_offset = u32be(sb, base + 0x18) as usize;
 
         let contains_sha1 = magic == STANDARD_MAGIC;
@@ -226,16 +330,41 @@ impl BinaryBundle {
         let ebx = read_assets(ebx_count, &mut pos)?;
         let res_table_offset = pos;
         let res = read_assets(res_count, &mut pos)?;
+        let res_type_offset = pos;
+        let res_meta_offset = res_type_offset + res_count * 4;
+        let res_rid_offset = res_meta_offset + res_count * 16;
+        let chunk_table_offset = res_rid_offset + res_count * 8;
+        if sb.len() < chunk_table_offset + chunk_count * 24 {
+            return Err(SuperbundleError::TooShort {
+                expected: chunk_table_offset + chunk_count * 24,
+                actual: sb.len(),
+            });
+        }
+        let chunks = (0..chunk_count)
+            .map(|i| {
+                let at = chunk_table_offset + i * 24;
+                BundleChunk {
+                    guid: ChunkGuid(sb[at..at + 16].try_into().expect("16 bytes")),
+                    logical_offset: u32be(sb, at + 16),
+                    logical_size: u32be(sb, at + 20),
+                }
+            })
+            .collect();
 
         Ok(BinaryBundle {
             ebx,
             res,
+            chunks,
             total_count,
             location_offset,
             data_offset,
             bundle_offset,
             ebx_table_offset,
             res_table_offset,
+            res_type_offset,
+            res_meta_offset,
+            res_rid_offset,
+            chunk_table_offset,
             sha1_table_offset,
         })
     }
@@ -245,6 +374,16 @@ impl BinaryBundle {
     /// counted towards `total_count`, so this only covers ebx+res).
     pub fn ebx_and_res_names(&self) -> impl Iterator<Item = &str> {
         self.ebx.iter().chain(self.res.iter()).map(|a| a.name.as_str())
+    }
+
+    /// Every entry's key, in the same order as [`Self::asset_locations`]
+    /// (ebx, then res, then chunks).
+    pub fn keys(&self) -> impl Iterator<Item = AssetKey> + '_ {
+        self.ebx
+            .iter()
+            .map(|a| AssetKey::Ebx(a.name.clone()))
+            .chain(self.res.iter().map(|a| AssetKey::Res(a.name.clone())))
+            .chain(self.chunks.iter().map(|c| AssetKey::Chunk(c.guid)))
     }
 
     /// Resolves every ebx/res/chunk asset in this bundle to a
@@ -348,7 +487,7 @@ impl BinaryBundle {
         sb: &[u8],
         install_chunk: u32,
         cas_index: u32,
-        targets: &std::collections::HashMap<&str, PatchTarget>,
+        targets: &HashMap<AssetKey, PatchTarget>,
     ) -> Result<Vec<u8>, SuperbundleError> {
         let bundle_start = self.bundle_offset as usize;
         let data_start = (self.bundle_offset + self.data_offset) as usize;
@@ -359,15 +498,35 @@ impl BinaryBundle {
         // assets and the location_offset header field (patched below once
         // the new data array's length is known).
         let mut out = sb[bundle_start..data_start].to_vec();
-        for (i, name) in self.ebx_and_res_names().enumerate() {
-            let Some(target) = targets.get(name) else { continue };
-            let (table_offset, local_index) = if i < self.ebx.len() {
-                (self.ebx_table_offset, i)
-            } else {
-                (self.res_table_offset, i - self.ebx.len())
-            };
-            let rel = table_offset + local_index * 8 + 4 - bundle_start;
-            out[rel..rel + 4].copy_from_slice(&target.new_original_size.to_be_bytes());
+        let keys: Vec<AssetKey> = self.keys().collect();
+        let (ebx_count, res_count) = (self.ebx.len(), self.res.len());
+        let mut put = |abs: usize, bytes: &[u8]| {
+            let rel = abs - bundle_start;
+            out[rel..rel + bytes.len()].copy_from_slice(bytes);
+        };
+        for (i, key) in keys.iter().enumerate() {
+            let Some(target) = targets.get(key) else { continue };
+            match key {
+                AssetKey::Ebx(_) => {
+                    put(self.ebx_table_offset + i * 8 + 4, &target.new_original_size.to_be_bytes());
+                }
+                AssetKey::Res(_) => {
+                    let j = i - ebx_count;
+                    put(self.res_table_offset + j * 8 + 4, &target.new_original_size.to_be_bytes());
+                    if let TargetExtra::Res { res_type, res_rid, res_meta } = target.extra {
+                        put(self.res_type_offset + j * 4, &res_type.to_be_bytes());
+                        put(self.res_meta_offset + j * 16, &res_meta);
+                        put(self.res_rid_offset + j * 8, &res_rid.to_be_bytes());
+                    }
+                }
+                AssetKey::Chunk(_) => {
+                    let k = i - ebx_count - res_count;
+                    if let TargetExtra::Chunk { logical_offset, logical_size } = target.extra {
+                        put(self.chunk_table_offset + k * 24 + 16, &logical_offset.to_be_bytes());
+                        put(self.chunk_table_offset + k * 24 + 20, &logical_size.to_be_bytes());
+                    }
+                }
+            }
 
             // The asset's hash has to follow its content. Leaving the
             // original here makes the bundle claim a hash that no longer
@@ -376,8 +535,7 @@ impl BinaryBundle {
             // dump, just a controlled exit), while the very same layer with
             // this table corrected runs. See [`sha1_table_offset`].
             if let Some(sha1_table) = self.sha1_table_offset {
-                let rel = sha1_table + i * 20 - bundle_start;
-                out[rel..rel + 20].copy_from_slice(&target.sha1);
+                put(sha1_table + i * 20, &target.sha1);
             }
         }
 
@@ -411,15 +569,7 @@ impl BinaryBundle {
             let orig_size = u32be(sb, cursor);
             cursor += 4;
 
-            let name = if i < self.ebx.len() {
-                Some(self.ebx[i].name.as_str())
-            } else if i < self.ebx.len() + self.res.len() {
-                Some(self.res[i - self.ebx.len()].name.as_str())
-            } else {
-                None // chunk entry - never a patch target today
-            };
-
-            let (ident, out_offset, out_size) = match name.and_then(|n| targets.get(n)) {
+            let (ident, out_offset, out_size) = match keys.get(i).and_then(|k| targets.get(k)) {
                 Some(target) => (
                     CasFileIdentifier { is_patch: true, install_chunk, cas: cas_index },
                     target.cas_offset,
@@ -586,15 +736,27 @@ pub fn parse_bundle_hash_map(toc: &[u8]) -> Result<Vec<i32>, SuperbundleError> {
 /// defined by the lookup property — every name resolves to its own
 /// position — which is exactly what the tests assert.
 pub fn build_bundle_hash_map(names: &[String]) -> (Vec<i32>, Vec<usize>) {
-    let count = names.len();
+    let keys: Vec<Vec<u8>> = names.iter().map(|n| n.to_ascii_lowercase().into_bytes()).collect();
+    build_hash_map(&keys)
+}
+
+/// Bucket a raw key hashes to, for a table of `count` entries.
+fn key_bucket(key: &[u8], count: usize, initial: u32) -> usize {
+    (hash_name(key, initial) % count as u32) as usize
+}
+
+/// [`build_bundle_hash_map`] over raw keys (already lowercased names, or
+/// chunk ids in [`ChunkGuid::to_dotnet_bytes`] order).
+fn build_hash_map(keys: &[Vec<u8>]) -> (Vec<i32>, Vec<usize>) {
+    let count = keys.len();
     if count == 0 {
         return (Vec::new(), Vec::new());
     }
 
     let mut hash_map = vec![-1i32; count];
     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); count];
-    for (i, name) in names.iter().enumerate() {
-        buckets[hash_bucket(name, count, HASH_INITIAL)].push(i);
+    for (i, key) in keys.iter().enumerate() {
+        buckets[key_bucket(key, count, HASH_INITIAL)].push(i);
     }
     // Most-collided buckets first: they're the hardest to place, and every
     // slot a uniquely-hashing name takes later would only constrain them
@@ -612,8 +774,8 @@ pub fn build_bundle_hash_map(names: &[String]) -> (Vec<i32>, Vec<usize>) {
         loop {
             slots.clear();
             let mut all_free = true;
-            for &name_index in group {
-                let slot = hash_bucket(&names[name_index], count, seed);
+            for &key_index in group {
+                let slot = key_bucket(&keys[key_index], count, seed);
                 if used[slot] || slots.contains(&slot) {
                     all_free = false;
                     break;
@@ -625,9 +787,9 @@ pub fn build_bundle_hash_map(names: &[String]) -> (Vec<i32>, Vec<usize>) {
             }
             seed += 1;
         }
-        hash_map[hash_bucket(&names[group[0]], count, HASH_INITIAL)] = seed as i32;
-        for (&name_index, &slot) in group.iter().zip(&slots) {
-            permutation[slot] = name_index;
+        hash_map[key_bucket(&keys[group[0]], count, HASH_INITIAL)] = seed as i32;
+        for (&key_index, &slot) in group.iter().zip(&slots) {
+            permutation[slot] = key_index;
             used[slot] = true;
         }
         bucket_index += 1;
@@ -635,12 +797,12 @@ pub fn build_bundle_hash_map(names: &[String]) -> (Vec<i32>, Vec<usize>) {
 
     let mut next_free = 0usize;
     while bucket_index < count && !buckets[bucket_index].is_empty() {
-        let name_index = buckets[bucket_index][0];
+        let key_index = buckets[bucket_index][0];
         while used[next_free] {
             next_free = (next_free + 1) % count;
         }
-        hash_map[hash_bucket(&names[name_index], count, HASH_INITIAL)] = -(next_free as i32) - 1;
-        permutation[next_free] = name_index;
+        hash_map[key_bucket(&keys[key_index], count, HASH_INITIAL)] = -(next_free as i32) - 1;
+        permutation[next_free] = key_index;
         used[next_free] = true;
         next_free = (next_free + 1) % count;
         bucket_index += 1;
@@ -784,6 +946,217 @@ pub fn rebuild_toc(toc: &[u8], bundles: &[BundleEntry]) -> Result<Vec<u8>, Super
     Ok(out)
 }
 
+/// One entry of a superbundle `.toc`'s chunk table: where a chunk that
+/// isn't in any bundle lives (`chunksN.toc` hold tens of thousands). Same
+/// field order as a bundle's per-asset location (`unk`, `isPatch`,
+/// catalog = install chunk, cas index), then offset and size in that cas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TocChunk {
+    pub guid: ChunkGuid,
+    pub unk: u8,
+    pub is_patch: bool,
+    pub catalog: u8,
+    pub cas: u8,
+    pub offset: u32,
+    pub size: u32,
+}
+
+/// The `.toc`'s chunk sections, located and validated: chunk hash map
+/// (`i32[count]`), id table (`count × (16-byte id, u32 index)`), then
+/// `count × 12` bytes of chunk data, then the string table — contiguous,
+/// in that order, on every `.toc` of this game. `None`-free: anything
+/// else is refused rather than guessed at.
+struct TocChunkLayout {
+    hash_map: usize,
+    guids: usize,
+    count: usize,
+    data: usize,
+    names: usize,
+}
+
+fn toc_chunk_layout(toc: &[u8]) -> Result<TocChunkLayout, SuperbundleError> {
+    if toc.len() < 4 || toc[0..4] != TOC_MAGIC {
+        return Err(SuperbundleError::InvalidMagic);
+    }
+    if toc.len() < TOC_HEADER_SIZE + 0x30 {
+        return Err(SuperbundleError::TooShort {
+            expected: TOC_HEADER_SIZE + 0x30,
+            actual: toc.len(),
+        });
+    }
+    let body = &toc[TOC_HEADER_SIZE..];
+    let layout = TocChunkLayout {
+        hash_map: u32be(body, 0x0C) as usize,
+        guids: u32be(body, 0x10) as usize,
+        count: i32be(body, 0x14).max(0) as usize,
+        data: u32be(body, 0x24) as usize,
+        names: u32be(body, 0x20) as usize,
+    };
+    let data_count = u32be(body, 0x28) as usize;
+    let table_end = u32be(body, 0x04) as usize + i32be(body, 0x08).max(0) as usize * 16;
+    if layout.hash_map < table_end
+        || layout.guids != layout.hash_map + layout.count * 4
+        || layout.data != layout.guids + layout.count * 20
+        || data_count != layout.count * 3
+        || layout.names != layout.data + data_count * 4
+        || body.len() < layout.names
+    {
+        return Err(SuperbundleError::UnexpectedTocLayout);
+    }
+    Ok(layout)
+}
+
+/// Whether a Patch `.toc`'s chunk table is an overlay over the Data one
+/// (`HasBaseChunks`, flag bit 1) — true for this game's `chunksN.toc`.
+pub fn has_base_chunks(toc: &[u8]) -> Result<bool, SuperbundleError> {
+    toc_chunk_layout(toc)?;
+    Ok(i32be(&toc[TOC_HEADER_SIZE..], 0x2C) & 0b10 != 0)
+}
+
+/// The `.toc`'s chunk table, in chunk-data order (the order
+/// [`patch_toc_chunk`] indexes by).
+pub fn parse_toc_chunks(toc: &[u8]) -> Result<Vec<TocChunk>, SuperbundleError> {
+    let l = toc_chunk_layout(toc)?;
+    let body = &toc[TOC_HEADER_SIZE..];
+    let mut guids = vec![None; l.count];
+    for i in 0..l.count {
+        let at = l.guids + i * 20;
+        let index = (u32be(body, at + 16) & 0x00FF_FFFF) as usize;
+        if !index.is_multiple_of(3) || index / 3 >= l.count {
+            return Err(SuperbundleError::UnexpectedTocLayout);
+        }
+        guids[index / 3] = Some(ChunkGuid::from_toc_bytes(body[at..at + 16].try_into().expect("16 bytes")));
+    }
+    guids
+        .into_iter()
+        .enumerate()
+        .map(|(i, guid)| {
+            let at = l.data + i * 12;
+            Ok(TocChunk {
+                guid: guid.ok_or(SuperbundleError::UnexpectedTocLayout)?,
+                unk: body[at],
+                is_patch: body[at + 1] != 0,
+                catalog: body[at + 2],
+                cas: body[at + 3],
+                offset: u32be(body, at + 4),
+                size: u32be(body, at + 8),
+            })
+        })
+        .collect()
+}
+
+fn write_toc_chunk_data(out: &mut [u8], c: &TocChunk) {
+    out[0] = c.unk;
+    out[1] = c.is_patch as u8;
+    out[2] = c.catalog;
+    out[3] = c.cas;
+    out[4..8].copy_from_slice(&c.offset.to_be_bytes());
+    out[8..12].copy_from_slice(&c.size.to_be_bytes());
+}
+
+/// Overwrites the location of the chunk at `data_index` (its position in
+/// [`parse_toc_chunks`]) in place; the id must stay the same.
+pub fn patch_toc_chunk(toc: &mut [u8], data_index: usize, chunk: &TocChunk) -> Result<(), SuperbundleError> {
+    let l = toc_chunk_layout(toc)?;
+    if data_index >= l.count {
+        return Err(SuperbundleError::UnexpectedTocLayout);
+    }
+    let at = TOC_HEADER_SIZE + l.data + data_index * 12;
+    write_toc_chunk_data(&mut toc[at..at + 12], chunk);
+    Ok(())
+}
+
+/// Resolves `guid` to its position in the id table using the `.toc`'s
+/// chunk hash map, exactly as the game does (the bundle hash over
+/// [`ChunkGuid::to_dotnet_bytes`]). Like [`lookup_bundle_index`], it
+/// answers for any input; callers check the id found there.
+pub fn lookup_chunk_slot(hash_map: &[i32], guid: ChunkGuid) -> Option<usize> {
+    let count = hash_map.len();
+    if count == 0 {
+        return None;
+    }
+    let key = guid.to_dotnet_bytes();
+    let v = hash_map[key_bucket(&key, count, HASH_INITIAL)];
+    Some(if v < 0 { (-v - 1) as usize } else { key_bucket(&key, count, v as u32) })
+}
+
+/// Reads a `.toc`'s chunk hash map and id table: `(hash_map, ids by slot)`.
+pub fn parse_toc_chunk_index(toc: &[u8]) -> Result<(Vec<i32>, Vec<ChunkGuid>), SuperbundleError> {
+    let l = toc_chunk_layout(toc)?;
+    let body = &toc[TOC_HEADER_SIZE..];
+    let hash_map = (0..l.count).map(|i| i32be(body, l.hash_map + i * 4)).collect();
+    let ids = (0..l.count)
+        .map(|i| {
+            let at = l.guids + i * 20;
+            ChunkGuid::from_toc_bytes(body[at..at + 16].try_into().expect("16 bytes"))
+        })
+        .collect();
+    Ok((hash_map, ids))
+}
+
+/// Rewrites `toc` with `chunks` as its chunk table (data order kept as
+/// given): a fresh hash map and id table for the new set — adding an
+/// entry changes the count, the hash map's modulus. Everything before the
+/// chunk sections (bundle table) and the string table after them are
+/// copied unchanged; only the offsets behind the chunk sections move.
+/// Used to *add* a chunk that only the Data `.toc` lists to a Patch-based
+/// `.toc` whose chunk table overlays it (see [`has_base_chunks`]).
+pub fn rebuild_toc_chunks(toc: &[u8], chunks: &[TocChunk]) -> Result<Vec<u8>, SuperbundleError> {
+    let l = toc_chunk_layout(toc)?;
+    let body = &toc[TOC_HEADER_SIZE..];
+    // Keep each existing id's index-field top byte (always 0x01 on this
+    // game's files); use the same for new ones.
+    let mut top_bytes: HashMap<ChunkGuid, u32> = HashMap::new();
+    for i in 0..l.count {
+        let at = l.guids + i * 20;
+        let guid = ChunkGuid::from_toc_bytes(body[at..at + 16].try_into().expect("16 bytes"));
+        top_bytes.insert(guid, u32be(body, at + 16) & 0xFF00_0000);
+    }
+
+    let count = chunks.len();
+    let keys: Vec<Vec<u8>> = chunks.iter().map(|c| c.guid.to_dotnet_bytes().to_vec()).collect();
+    let (hash_map, permutation) = build_hash_map(&keys);
+
+    let mut out = toc[..TOC_HEADER_SIZE + l.hash_map].to_vec();
+    let body_start = TOC_HEADER_SIZE;
+    for v in &hash_map {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    let guids_offset = out.len() - body_start;
+    for &data_index in &permutation {
+        let c = &chunks[data_index];
+        out.extend_from_slice(&c.guid.to_toc_bytes());
+        let top = top_bytes.get(&c.guid).copied().unwrap_or(0x0100_0000);
+        out.extend_from_slice(&(top | (data_index as u32 * 3)).to_be_bytes());
+    }
+    let data_offset = out.len() - body_start;
+    for c in chunks {
+        let mut entry = [0u8; 12];
+        write_toc_chunk_data(&mut entry, c);
+        out.extend_from_slice(&entry);
+    }
+    let names_offset = out.len() - body_start;
+    out.extend_from_slice(&body[l.names..]);
+
+    let hdr = &mut out[body_start..body_start + 0x30];
+    hdr[0x10..0x14].copy_from_slice(&(guids_offset as u32).to_be_bytes());
+    hdr[0x14..0x18].copy_from_slice(&(count as i32).to_be_bytes());
+    for field in [0x18, 0x1C, 0x24] {
+        hdr[field..field + 4].copy_from_slice(&(data_offset as u32).to_be_bytes());
+    }
+    hdr[0x20..0x24].copy_from_slice(&(names_offset as u32).to_be_bytes());
+    hdr[0x28..0x2C].copy_from_slice(&((count * 3) as u32).to_be_bytes());
+    Ok(out)
+}
+
+/// Per-kind fields a repointed asset also changes in the bundle meta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetExtra {
+    None,
+    Res { res_type: u32, res_rid: u64, res_meta: [u8; 16] },
+    Chunk { logical_offset: u32, logical_size: u32 },
+}
+
 /// Where a patched asset's new content will live once written: its length
 /// (for the `BinaryBundle` metadata's `originalSize`) and its Oodle
 /// block's position/size in a freshly written `.cas` file (`cas_size` is
@@ -791,6 +1164,7 @@ pub fn rebuild_toc(toc: &[u8], bundles: &[BundleEntry]) -> Result<Vec<u8>, Super
 /// original data is laid out - see `docs/FILE_FORMATS.md`).
 #[derive(Debug, Clone, Copy)]
 pub struct PatchTarget {
+    /// `originalSize` for ebx/res (chunks have no such field).
     pub new_original_size: u32,
     pub cas_offset: u32,
     pub cas_size: u32,
@@ -799,6 +1173,7 @@ pub struct PatchTarget {
     /// `sha1` field holds — see `fbmod::PatchedAsset::sha1`. Written into
     /// the bundle meta's hash table by [`BinaryBundle::rebuild_patched`].
     pub sha1: [u8; 20],
+    pub extra: TargetExtra,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -948,6 +1323,21 @@ impl fmt::Display for CompressionType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The save-icon texture's chunk, as it appears in this game's files:
+    /// text form in the `.fbmod`, .NET order inside the texture header.
+    #[test]
+    fn chunk_guid_byte_orders_match_the_game_files() {
+        let g = ChunkGuid::parse_str("4cf81925-2943-072a-eb81-087e340239f5").unwrap();
+        assert_eq!(g.0[..4], [0x4c, 0xf8, 0x19, 0x25]);
+        assert_eq!(
+            g.to_dotnet_bytes(),
+            [0x25, 0x19, 0xf8, 0x4c, 0x43, 0x29, 0x2a, 0x07, 0xeb, 0x81, 0x08, 0x7e, 0x34, 0x02, 0x39, 0xf5]
+        );
+        assert_eq!(ChunkGuid::from_toc_bytes(&g.to_toc_bytes()), g);
+        assert_eq!(g.to_string(), "4cf81925-2943-072a-eb81-087e340239f5");
+        assert_eq!(ChunkGuid::parse_str("not-a-guid"), None);
+    }
 
     fn synthetic_toc(bundle_name: &str, bundle_offset: u64) -> Vec<u8> {
         let mut data = vec![0u8; TOC_HEADER_SIZE];
@@ -1133,6 +1523,215 @@ mod tests {
         sb
     }
 
+    /// A bundle with full res arrays and a chunk table, laid out like
+    /// Frosty's `WriteBundle`: header, sha1s, name tables, resType,
+    /// resMeta, resRid, chunk table, strings; every location explicit.
+    fn synthetic_full_bundle(
+        ebx: &[(&str, u32)],
+        res: &[(&str, u32, u32, [u8; 16], u64)],
+        chunks: &[(ChunkGuid, u32, u32)],
+    ) -> Vec<u8> {
+        let total = ebx.len() + res.len() + chunks.len();
+        let names: Vec<&str> = ebx.iter().map(|e| e.0).chain(res.iter().map(|r| r.0)).collect();
+        let mut strings = Vec::new();
+        let mut name_offsets = Vec::new();
+        for n in &names {
+            name_offsets.push(strings.len() as u32);
+            strings.extend_from_slice(n.as_bytes());
+            strings.push(0);
+        }
+        let tables = names.len() * 8 + res.len() * (4 + 16 + 8) + chunks.len() * 24;
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&0u32.to_be_bytes());
+        meta.extend_from_slice(&(STANDARD_MAGIC ^ SALT).to_be_bytes());
+        meta.extend_from_slice(&(total as u32).to_be_bytes());
+        meta.extend_from_slice(&(ebx.len() as i32).to_be_bytes());
+        meta.extend_from_slice(&(res.len() as i32).to_be_bytes());
+        meta.extend_from_slice(&(chunks.len() as i32).to_be_bytes());
+        meta.extend_from_slice(&((0x24 - 4 + total * 20 + tables) as u32).to_be_bytes());
+        meta.extend_from_slice(&[0u8; 8]);
+        meta.extend(std::iter::repeat_n(0u8, total * 20));
+        for (i, size) in ebx.iter().map(|e| e.1).chain(res.iter().map(|r| r.1)).enumerate() {
+            meta.extend_from_slice(&name_offsets[i].to_be_bytes());
+            meta.extend_from_slice(&size.to_be_bytes());
+        }
+        for r in res {
+            meta.extend_from_slice(&r.2.to_be_bytes());
+        }
+        for r in res {
+            meta.extend_from_slice(&r.3);
+        }
+        for r in res {
+            meta.extend_from_slice(&r.4.to_be_bytes());
+        }
+        for c in chunks {
+            meta.extend_from_slice(&c.0 .0);
+            meta.extend_from_slice(&c.1.to_be_bytes());
+            meta.extend_from_slice(&c.2.to_be_bytes());
+        }
+        meta.extend_from_slice(&strings);
+
+        let data_offset = 0x20 + meta.len() as u32;
+        let location_offset = data_offset + total as u32 * 12;
+        let mut sb = vec![0u8; 0x20];
+        sb[0x00..0x04].copy_from_slice(&0x20i32.to_be_bytes());
+        sb[0x08..0x0C].copy_from_slice(&location_offset.to_be_bytes());
+        sb[0x0C..0x10].copy_from_slice(&(total as i32).to_be_bytes());
+        sb[0x10..0x14].copy_from_slice(&data_offset.to_be_bytes());
+        sb.extend_from_slice(&meta);
+        for i in 0..total as u32 {
+            sb.extend_from_slice(&i.to_be_bytes());
+            sb.extend_from_slice(&(1000 + i).to_be_bytes());
+            sb.extend_from_slice(&(50 + i).to_be_bytes());
+        }
+        sb.extend(std::iter::repeat_n(1u8, total));
+        sb
+    }
+
+    /// The 2026-12-12 black-screen bug: a texture is an ebx and a res of
+    /// the same name; repointing the res must leave the ebx alone, and
+    /// res/chunk targets carry their own meta fields.
+    #[test]
+    fn rebuild_patched_tells_same_named_ebx_and_res_apart_and_writes_res_and_chunk_fields() {
+        let guid = ChunkGuid::parse_str("4cf81925-2943-072a-eb81-087e340239f5").unwrap();
+        let other = ChunkGuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        let sb = synthetic_full_bundle(
+            &[("ui/logo", 7000), ("ui/other", 10)],
+            &[("ui/logo", 132, 0x6bde20ba, [0x0c; 16], 0x55dc)],
+            &[(other, 0, 100), (guid, 0, 4096)],
+        );
+        let bundle = BinaryBundle::parse(&sb, 0).unwrap();
+        assert_eq!(bundle.chunks[1], BundleChunk { guid, logical_offset: 0, logical_size: 4096 });
+        let before = bundle.asset_locations(&sb).unwrap();
+
+        let mut targets = HashMap::new();
+        targets.insert(
+            AssetKey::Res("ui/logo".into()),
+            PatchTarget {
+                new_original_size: 140,
+                cas_offset: 0,
+                cas_size: 148,
+                sha1: [1; 20],
+                extra: TargetExtra::Res { res_type: 0x6bde20ba, res_rid: 0x77, res_meta: [0x0d; 16] },
+            },
+        );
+        targets.insert(
+            AssetKey::Chunk(guid),
+            PatchTarget {
+                new_original_size: 0,
+                cas_offset: 148,
+                cas_size: 5000,
+                sha1: [2; 20],
+                extra: TargetExtra::Chunk { logical_offset: 0, logical_size: 8192 },
+            },
+        );
+        let rebuilt = bundle.rebuild_patched(&sb, 1, 19, &targets).unwrap();
+        let after = BinaryBundle::parse(&rebuilt, 0).unwrap();
+        let locs = after.asset_locations(&rebuilt).unwrap();
+
+        // ebx "ui/logo" (index 0) untouched in every respect.
+        assert_eq!(after.ebx[0].original_size, 7000);
+        assert_eq!(locs[0], before[0]);
+        assert_eq!(&rebuilt[after.sha1_table_offset.unwrap()..][..20], &[0u8; 20]);
+
+        // res "ui/logo" (index 2) repointed with its meta fields.
+        let patched = CasFileIdentifier { is_patch: true, install_chunk: 1, cas: 19 };
+        assert_eq!((locs[2].ident, locs[2].offset, locs[2].size), (patched, 0, 148));
+        assert_eq!(after.res[0].original_size, 140);
+        assert_eq!(&rebuilt[after.res_meta_offset..][..16], &[0x0d; 16]);
+        assert_eq!(u64be(&rebuilt, after.res_rid_offset), 0x77);
+        assert_eq!(&rebuilt[after.sha1_table_offset.unwrap() + 2 * 20..][..20], &[1; 20]);
+
+        // chunk (index 4) repointed with its new logical size; the other chunk kept.
+        assert_eq!((locs[4].ident, locs[4].offset, locs[4].size), (patched, 148, 5000));
+        assert_eq!(after.chunks[1].logical_size, 8192);
+        assert_eq!(after.chunks[0], bundle.chunks[0]);
+        assert_eq!(locs[3], before[3]);
+        assert_eq!(&rebuilt[after.sha1_table_offset.unwrap() + 4 * 20..][..20], &[2; 20]);
+    }
+
+    /// A `.toc` with no bundles and `chunks` as its chunk table, laid out
+    /// like this game's `chunksN.toc` (ids placed by the real hash map).
+    fn synthetic_chunk_toc(chunks: &[TocChunk]) -> Vec<u8> {
+        let mut toc = vec![0u8; TOC_HEADER_SIZE];
+        toc[0..4].copy_from_slice(&TOC_MAGIC);
+        let mut body = vec![0u8; 0x30];
+        body[0x00..0x04].copy_from_slice(&0x30u32.to_be_bytes());
+        body[0x04..0x08].copy_from_slice(&0x30u32.to_be_bytes());
+        for f in [0x0C, 0x10, 0x18, 0x1C, 0x20, 0x24] {
+            body[f..f + 4].copy_from_slice(&0x30u32.to_be_bytes());
+        }
+        body[0x2C..0x30].copy_from_slice(&2i32.to_be_bytes()); // HasBaseChunks
+        toc.extend_from_slice(&body);
+        rebuild_toc_chunks(&toc, chunks).unwrap()
+    }
+
+    fn toc_chunk(n: u8, cas: u8) -> TocChunk {
+        let mut id = [0u8; 16];
+        id[15] = n;
+        id[0] = n.wrapping_mul(37);
+        TocChunk { guid: ChunkGuid(id), unk: 0, is_patch: false, catalog: 1, cas, offset: 100 * n as u32, size: 10 + n as u32 }
+    }
+
+    #[test]
+    fn toc_chunk_table_round_trips_through_patch_and_rebuild() {
+        let chunks: Vec<TocChunk> = (1..=40).map(|n| toc_chunk(n, 4)).collect();
+        let mut toc = synthetic_chunk_toc(&chunks);
+        assert!(has_base_chunks(&toc).unwrap());
+        assert_eq!(parse_toc_chunks(&toc).unwrap(), chunks);
+
+        let (hash_map, ids) = parse_toc_chunk_index(&toc).unwrap();
+        for c in &chunks {
+            assert_eq!(ids[lookup_chunk_slot(&hash_map, c.guid).unwrap()], c.guid);
+        }
+
+        // In place: one entry moves to our cas.
+        let moved = TocChunk { is_patch: true, catalog: 2, cas: 19, offset: 0, size: 999, ..chunks[7] };
+        patch_toc_chunk(&mut toc, 7, &moved).unwrap();
+        let mut expected = chunks.clone();
+        expected[7] = moved;
+        assert_eq!(parse_toc_chunks(&toc).unwrap(), expected);
+
+        // Adding an entry rebuilds the hash map; every id still resolves.
+        let added = TocChunk { is_patch: true, catalog: 2, cas: 19, ..toc_chunk(200, 0) };
+        expected.push(added);
+        let rebuilt = rebuild_toc_chunks(&toc, &expected).unwrap();
+        assert_eq!(parse_toc_chunks(&rebuilt).unwrap(), expected);
+        let (hash_map, ids) = parse_toc_chunk_index(&rebuilt).unwrap();
+        for c in &expected {
+            assert_eq!(ids[lookup_chunk_slot(&hash_map, c.guid).unwrap()], c.guid);
+        }
+    }
+
+    /// Every chunk table this game ships decodes with our reader and hash,
+    /// and survives a rebuild with one added entry.
+    #[test]
+    #[ignore = "requires a real NFS Heat install"]
+    fn real_toc_chunk_tables_decode_and_rebuild() {
+        let game = std::env::var("NFS_HEAT_PATH")
+            .unwrap_or_else(|_| "/home/daelon4ik/steam_game/steamapps/common/Need for Speed Heat".to_string());
+        let mut total = 0;
+        for base in ["Patch", "Data"] {
+            for n in 0..3 {
+                let path = format!("{game}/{base}/Win32/chunks{n}.toc");
+                let toc = std::fs::read(&path).unwrap();
+                let chunks = parse_toc_chunks(&toc).unwrap();
+                let (hash_map, ids) = parse_toc_chunk_index(&toc).unwrap();
+                for c in &chunks {
+                    assert_eq!(ids[lookup_chunk_slot(&hash_map, c.guid).unwrap()], c.guid, "{path}");
+                }
+                assert_eq!(has_base_chunks(&toc).unwrap(), base == "Patch", "{path}");
+                let mut more = chunks.clone();
+                more.push(TocChunk { guid: ChunkGuid([0xEE; 16]), ..chunks[0] });
+                let rebuilt = rebuild_toc_chunks(&toc, &more).unwrap();
+                assert_eq!(parse_toc_chunks(&rebuilt).unwrap(), more, "{path}");
+                assert_eq!(rebuild_toc_chunks(&toc, &chunks).unwrap().len(), toc.len(), "{path}");
+                total += chunks.len();
+            }
+        }
+        assert!(total > 100_000);
+    }
+
     #[test]
     fn rebuild_patched_reencodes_the_shared_identifier_chain_around_a_target() {
         // Four assets all structurally sharing asset 0's identifier
@@ -1159,7 +1758,10 @@ mod tests {
         let original_locs = bundle.asset_locations(&sb).unwrap();
 
         let mut targets = std::collections::HashMap::new();
-        targets.insert("b_target", PatchTarget { new_original_size: 999, cas_offset: 64, cas_size: 128, sha1: [0xAB; 20] });
+        targets.insert(
+            AssetKey::Ebx("b_target".into()),
+            PatchTarget { new_original_size: 999, cas_offset: 64, cas_size: 128, sha1: [0xAB; 20], extra: TargetExtra::None },
+        );
 
         let rebuilt = bundle.rebuild_patched(&sb, 2, 9, &targets).unwrap();
         assert_eq!(
@@ -1252,12 +1854,13 @@ mod tests {
 
         let mut targets = std::collections::HashMap::new();
         targets.insert(
-            "vehicles/bar_ebx",
+            AssetKey::Ebx("vehicles/bar_ebx".into()),
             PatchTarget {
                 new_original_size: 999,
                 cas_offset: 4096,
                 cas_size: 512,
                 sha1: [0xCD; 20],
+                extra: TargetExtra::None,
             },
         );
         let rebuilt = bundle.rebuild_patched(&sb, 0, 7, &targets).unwrap();
@@ -1334,6 +1937,7 @@ mod tests {
         assert_eq!(bundle.ebx.len(), 4);
         assert_eq!(bundle.res.len(), 1);
         assert_eq!(bundle.total_count, 7); // 4 ebx + 1 res + 2 chunk
+        assert_eq!(bundle.chunks.len(), 2);
         let sizes: Vec<u32> = bundle.ebx.iter().map(|e| e.original_size).collect();
         assert_eq!(sizes, vec![2992, 480, 6240, 7824]);
 

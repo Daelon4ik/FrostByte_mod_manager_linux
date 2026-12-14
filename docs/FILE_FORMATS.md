@@ -1518,6 +1518,65 @@ chunk-блок. Байтовая идентичность с исходным ф
 добавление, и та же семантика, что уже реализована в
 `install::locate_assets`.
 
+## Обновление 2026-12-12: настоящий формат `.fbmod`, chunk'и в `.toc`, коллизия ebx/res по имени
+
+Чёрный экран с UNITE Heat (зависание примерно на 21-й секунде, игра не
+открывает characters/vehicles/frontend) нашли бисекцией по ассетам на
+реальной игре. Виноват один ассет: `ui/textures/common/nfs_save_icon_logo`
+(globals, бандл `Win32/configurations/gameconfigurations/gameconfiguration`).
+
+**Причина 1: ebx и res с одним именем.** У TextureAsset ebx и его res
+(заголовок текстуры) одинаковые имена. `locate`/`rebuild_patched` искали
+только по имени, поэтому ebx тоже перенаправлялся на байты res. Зависание
+повторялось и с ванильным блоком, так что дело было не в содержимом мода.
+Теперь ключ ассета `AssetKey::{Ebx, Res, Chunk}`: три независимых пространства имён.
+
+**Причина 2: chunk'и не ставились.** 256 из 285 заголовков текстур UNITE
+отличаются от ванильных (размеры, мипы), и 284 из них ссылаются на chunk'и,
+которые мод заменяет. Пока chunk'и не ставились, игра доходила до frontend
+и выходила примерно через 45 секунд с кодом 0.
+
+**Настоящий формат `.fbmod`** (по исходникам FrostyToolsuite, сверено на
+четырёх реальных модах, у всех ресурсов sha1(блок) == sha1 из заголовка):
+- Заголовок: magic `FROSTY\0\x01` (u64), u32 версия, i64 dataOffset,
+  i32 dataCount, профиль (строка с длиной в u8), i32 gameVersion.
+- Details: 5 NUL-строк, при версии ≥ 5 их 6 (добавлена ссылка).
+- Ресурсы: i32 количество, затем у каждого: тип u8 (0 embedded, 1 ebx,
+  2 res, 3 chunk, 4 bundle), i32 index, имя. Если index != -1, дальше идут
+  sha1[20], i64 size, u8 flags (0x01 inline, 0x02 IsTocChunk, 0x08 IsAdded),
+  i32 handler, userData (cstr, версия ≥ 3), затем i32 + i32[] bundlesToAdd.
+  - res дополнительно: u32 resType, u64 resRid, i32 длина + resMeta.
+  - chunk дополнительно: u32 rangeStart, rangeEnd, logicalOffset,
+    logicalSize, i32 h32, i32 firstMip.
+- Список ресурсов заканчивается ровно на dataOffset (это проверяется).
+  По dataOffset лежит таблица dataCount × (i64 offset, i64 size), за ней
+  данные: готовые к записи в cas цепочки Oodle-блоков.
+
+**Таблица chunk'ов в `.toc`** (смещения после 0x22C):
+- Поля заголовка: 0x0C chunkHashMap, 0x10 chunkGuid, 0x14 chunksCount,
+  0x18/0x1C/0x24 chunkData, 0x20 names, 0x28 dataCount (= 3×chunks),
+  флаг 0x2C bit1 = HasBaseChunks.
+- Секции идут подряд: hashmap i32[count] → guid-таблица (16 байт GUID
+  в обратном .NET-порядке + u32 = 0x01000000 | dataIndex×3) → chunkData
+  (по 12 байт: unk, isPatch, catalog, cas, u32 offset, u32 size) → names.
+- Hashmap считается тем же CHD/FNV, что и у бандлов, по .NET-байтам GUID.
+  Проверено на всех chunks*.toc, совпадает на 100%.
+- Порядки байт GUID: текстовый (RFC) используется в таблице chunk'ов
+  бандла, .NET ToByteArray в заголовке текстуры, обратный .NET в `.toc`.
+- `Patch/chunksN.toc` с HasBaseChunks накладываются поверх таблиц Data, как
+  бандлы при HasBaseBundles. `chunksN.sb` пустые (0 байт), и у `chunksN`
+  нет install chunk в layout.toc: catalog указан в каждой записи.
+
+**Где лежат 381 chunk UNITE** (у всех стоит IsTocChunk):
+- 349 в таблицах `.toc`: Data chunks2 182, Data chunks1 109, Patch chunks2 46,
+  Patch chunks1 11, Data chunks0 1. 37 из них есть в двух `.toc`.
+- 32 только в списках chunk'ов бандлов (mainlevel, frontend,
+  sequences_gameplay, globals).
+
+Frosty (HeatBundle) правит запись `.toc` и **все** бандлы, где есть chunk,
+плюс resType/resRid/resMeta у res. Записи, которые есть только в Data, он
+не трогает. Мы добавляем их в Patch-`.toc` слоя, так же как бандлы из Data.
+
 ## Ссылки для research spike
 
 - [505e06b2/FrostyToolsuite-Linux](https://github.com/505e06b2/FrostyToolsuite-Linux)
