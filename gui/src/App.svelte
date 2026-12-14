@@ -3,6 +3,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import TopBar from "./lib/TopBar.svelte";
   import EmptyState from "./lib/EmptyState.svelte";
+  import Launcher from "./lib/Launcher.svelte";
   import { loadPrefs, pickSaved, resolveTheme, savePrefs, type Prefs } from "./lib/prefs";
   import type { GameArt, GameInfo } from "./lib/types";
   import { errText } from "./lib/util";
@@ -50,6 +51,7 @@
   }
 
   function selectGame(g: GameInfo) {
+    if (locked) return;
     selected = g;
     modsOpen = false;
     updatePrefs({ lastGameId: g.app_id });
@@ -88,13 +90,21 @@
       />
     {/if}
   {:else}
-    <!-- Task 5 replaces this with <Launcher>. -->
-    <div class="placeholder">
-      <h1>{selected.name}</h1>
-      {#each games as g (g.app_id)}
-        <button on:click={() => selectGame(g)}>{g.name}</button>
-      {/each}
-    </div>
+    {#key selected.app_id}
+      <Launcher
+        game={selected}
+        {games}
+        {art}
+        {modsOpen}
+        savedProfilePath={prefs.lastProfileByGame[selected.app_id]}
+        onProfileChosen={(path) =>
+          selected &&
+          updatePrefs({ lastProfileByGame: { ...prefs.lastProfileByGame, [selected.app_id]: path } })}
+        onSelectGame={selectGame}
+        onBusyChange={(b) => (locked = b)}
+        onModsInfo={(i) => (modsInfo = i)}
+      />
+    {/key}
   {/if}
 </main>
 
@@ -103,8 +113,5 @@
     display: flex;
     flex-direction: column;
     height: 100vh;
-  }
-  .placeholder {
-    padding: 2rem;
   }
 </style>
