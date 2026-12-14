@@ -1,27 +1,49 @@
+/* Тема «Ночной город». Режим выбирается атрибутом
+   <html data-theme="dark|light"> (см. App.svelte, prefs.ts). Раскраска
+   (.livery) одна и та же в обоих режимах — меняются только панели и текст. */
+
 :root {
-  color-scheme: light dark;
-  --bg: #1e1e20;
-  --bg-alt: #26262a;
-  --fg: #eee;
-  --border: #3a3a3d;
-  --accent: #5a7fe0;
-  --ok: #4fb877;
-  --warn: #e0a55a;
-  --danger: #e05a5a;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --pink: #ff2e88;
+  --cyan: #2ec5ff;
+  --livery-base-a: #140a1f;
+  --livery-base-b: #2a1236;
+  --font-display: "Exo 2", system-ui, sans-serif;
+  --font-body: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --topbar-h: 40px;
+  font-family: var(--font-body);
   font-size: 14px;
 }
 
-@media (prefers-color-scheme: light) {
-  :root {
-    --bg: #fafafa;
-    --bg-alt: #f0f0f2;
-    --fg: #1a1a1a;
-    --border: #d8d8d8;
-    --ok: #2a8a50;
-    --warn: #b36b12;
-    --danger: #c43c3c;
-  }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b0910;
+  --panel: rgba(16, 11, 24, 0.94);
+  --panel-solid: #120d1b;
+  --row: rgba(255, 255, 255, 0.06);
+  --row-hover: rgba(255, 255, 255, 0.1);
+  --fg: #f1edf5;
+  --fg-muted: rgba(241, 237, 245, 0.62);
+  --border: rgba(255, 255, 255, 0.16);
+  --ok: #3ddc84;
+  --warn: #ffb020;
+  --danger: #ff4d6a;
+  --art-shade: linear-gradient(0deg, rgba(0, 0, 0, 0.75), transparent 40%);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f1f7;
+  --panel: rgba(255, 255, 255, 0.95);
+  --panel-solid: #ffffff;
+  --row: rgba(0, 0, 0, 0.045);
+  --row-hover: rgba(0, 0, 0, 0.08);
+  --fg: #1b1522;
+  --fg-muted: rgba(27, 21, 34, 0.62);
+  --border: rgba(0, 0, 0, 0.16);
+  --ok: #17864a;
+  --warn: #a86400;
+  --danger: #c8213e;
+  --art-shade: linear-gradient(0deg, rgba(255, 255, 255, 0.6), transparent 40%);
 }
 
 * {
@@ -29,135 +51,169 @@
 }
 
 html,
-body {
+body,
+#app {
   margin: 0;
   height: 100%;
+  overflow: hidden;
   background: var(--bg);
   color: var(--fg);
 }
 
+h1,
 h2,
 h3 {
   margin: 0;
-}
-h2 {
-  font-size: 1.3rem;
-}
-h3 {
-  font-size: 1.05rem;
+  font-family: var(--font-display);
 }
 
 button {
   font: inherit;
-  padding: 0.35rem 0.8rem;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--fg);
+  color: inherit;
   cursor: pointer;
 }
-
-button:hover:not(:disabled) {
-  border-color: var(--accent);
-}
-
 button:disabled {
-  opacity: 0.5;
   cursor: default;
-}
-
-button.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: white;
-}
-
-button.ghost {
-  background: transparent;
-  border-color: transparent;
-  opacity: 0.8;
-}
-button.ghost:hover:not(:disabled) {
-  border-color: var(--border);
-  opacity: 1;
-}
-
-button.danger:hover:not(:disabled) {
-  border-color: var(--danger);
-  color: var(--danger);
-}
-
-button.icon {
-  padding: 0.15rem 0.45rem;
-  line-height: 1.2;
+  opacity: 0.45;
 }
 
 input[type="text"] {
   font: inherit;
-  padding: 0.35rem 0.6rem;
-  border-radius: 6px;
+  padding: 0.5rem 0.75rem;
+  border-radius: 3px;
   border: 1px solid var(--border);
-  background: var(--bg);
+  background: var(--panel-solid);
   color: var(--fg);
 }
-
-/* ---- shared bits ---- */
-
-.card {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg-alt);
-  padding: 0.6rem 0.8rem;
+input[type="text"]:focus {
+  outline: 2px solid var(--cyan);
+  outline-offset: 1px;
 }
+
+/* ---- раскраска ---- */
+
+.livery {
+  background:
+    linear-gradient(118deg, transparent 0 46%, var(--pink) 46% 54%, transparent 54% 56%, var(--cyan) 56% 60%, transparent 60%),
+    repeating-linear-gradient(118deg, rgba(255, 255, 255, 0.04) 0 2px, transparent 2px 8px),
+    linear-gradient(90deg, var(--livery-base-a), var(--livery-base-b));
+  color: #fff;
+}
+
+/* ---- косые кнопки: <button class="skew primary"><span>…</span></button> ---- */
+
+.skew {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4em;
+  padding: 0.55rem 1.1rem;
+  border-radius: 2px;
+  border: 2px solid var(--border);
+  background: transparent;
+  transform: skewX(-12deg);
+  font-family: var(--font-display);
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.skew > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4em;
+  transform: skewX(12deg);
+}
+.skew:hover:not(:disabled) {
+  border-color: var(--fg-muted);
+}
+.skew:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 3px;
+}
+.skew.primary {
+  background: var(--pink);
+  border-color: var(--pink);
+  color: #fff;
+  box-shadow: 0 6px 20px rgba(255, 46, 136, 0.35);
+}
+.skew.primary:hover:not(:disabled) {
+  border-color: #fff;
+}
+.skew.secondary {
+  border-color: var(--cyan);
+  background: rgba(46, 197, 255, 0.12);
+}
+.skew.secondary:hover:not(:disabled) {
+  border-color: #fff;
+}
+.skew.on {
+  background: var(--cyan);
+  border-color: var(--cyan);
+  color: #0b0b10;
+}
+
+/* ---- выпадающие меню (⚙, ⋯, профиль) ---- */
+
+.menu {
+  position: absolute;
+  z-index: 50;
+  min-width: 13rem;
+  padding: 4px;
+  border-radius: 5px;
+  background: var(--panel-solid);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+.menu button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 0.45rem 0.7rem;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+}
+.menu button:hover:not(:disabled),
+.menu button:focus-visible {
+  background: var(--row-hover);
+  outline: none;
+}
+.menu button.danger {
+  color: var(--danger);
+}
+.menu hr {
+  border: 0;
+  height: 1px;
+  margin: 4px 2px;
+  background: var(--border);
+}
+
+/* ---- общее ---- */
 
 .mono {
-  font-family: monospace;
-  font-size: 0.85em;
-  opacity: 0.7;
+  font-family: ui-monospace, monospace;
+  font-size: 0.8em;
+  color: var(--fg-muted);
   overflow-wrap: anywhere;
 }
-
 .muted {
-  opacity: 0.65;
+  color: var(--fg-muted);
 }
-
 .error {
   color: var(--danger);
-  margin: 0;
   white-space: pre-wrap;
 }
-
 .ok {
   color: var(--ok);
 }
 
-.badge {
-  display: inline-block;
-  font-size: 0.75rem;
-  font-weight: 500;
-  padding: 0.05rem 0.45rem;
-  border-radius: 999px;
-  border: 1px solid currentColor;
-  white-space: nowrap;
-  vertical-align: middle;
-}
-.badge.ok {
-  color: var(--ok);
-}
-.badge.warn {
-  color: var(--warn);
-}
-.badge.danger {
-  color: var(--danger);
-}
-.badge.accent {
-  color: var(--accent);
-}
-
+/* UnresolvedList */
 .warning {
   font-size: 0.85em;
   border: 1px solid var(--warn);
-  border-radius: 6px;
+  border-radius: 4px;
   padding: 0.4rem 0.7rem;
 }
 .warning summary {
@@ -166,9 +222,9 @@ input[type="text"] {
 .warning ul {
   margin: 0.3rem 0 0;
   padding-left: 1.2rem;
-  max-height: 10rem;
+  max-height: 8rem;
   overflow-y: auto;
-  font-family: monospace;
+  font-family: ui-monospace, monospace;
   font-size: 0.9em;
   overflow-wrap: anywhere;
 }
