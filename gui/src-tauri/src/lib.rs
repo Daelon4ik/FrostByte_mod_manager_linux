@@ -47,6 +47,13 @@ fn list_games() -> CmdResult<Vec<GameInfo>> {
         .collect())
 }
 
+#[tauri::command(async)]
+fn game_art(app_id: String) -> modmgr_core::steam::GameArt {
+    modmgr_core::steam::default_steam_root()
+        .map(|root| modmgr_core::steam::find_game_art(&root, &app_id))
+        .unwrap_or_default()
+}
+
 #[derive(Serialize)]
 struct GameStatus {
     install_supported: bool,
@@ -527,6 +534,12 @@ async fn apply_profile(app: tauri::AppHandle, profile_path: String, force: bool)
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
+            // Let the webview load game artwork — from Steam's library cache
+            // and nowhere else (see `game_art`).
+            if let Some(root) = modmgr_core::steam::default_steam_root() {
+                app.asset_protocol_scope()
+                    .allow_directory(modmgr_core::steam::library_cache_dir(&root), true)?;
+            }
             if cfg!(debug_assertions) {
                 app.handle().plugin(
                     tauri_plugin_log::Builder::default()
@@ -540,6 +553,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             list_games,
+            game_art,
             game_status,
             launch_game,
             remove_mod_layer,

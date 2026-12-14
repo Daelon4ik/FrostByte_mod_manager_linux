@@ -14,6 +14,13 @@ export interface GameInfo extends SteamGame {
   install_supported: boolean;
 }
 
+/** `game_art` result: paths of Steam's cached artwork (pass to `convertFileSrc`). */
+export interface GameArt {
+  cover: string | null;
+  hero: string | null;
+  logo: string | null;
+}
+
 export interface ProfileSummary {
   name: string;
   path: string;

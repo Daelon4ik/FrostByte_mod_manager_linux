@@ -44,6 +44,45 @@ pub fn default_steam_root() -> Option<PathBuf> {
     .find(|p| p.is_dir())
 }
 
+/// Library artwork Steam has cached for a game — the GUI shows it as the
+/// game's cover, background and logo. Only ever read from the user's own
+/// disk at runtime, never bundled (see CONTRIBUTING, «Легальные рамки»).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct GameArt {
+    /// Portrait cover, `library_600x900.jpg`.
+    pub cover: Option<PathBuf>,
+    /// Wide background, `library_hero.jpg`.
+    pub hero: Option<PathBuf>,
+    /// Transparent logo, `logo.png`.
+    pub logo: Option<PathBuf>,
+}
+
+pub fn library_cache_dir(steam_root: &Path) -> PathBuf {
+    steam_root.join("appcache/librarycache")
+}
+
+/// Looks up `app_id`'s artwork in Steam's library cache. Newer Steam keeps
+/// it in `<cache>/<app_id>/<name>`, older builds flat as
+/// `<cache>/<app_id>_<name>`; the per-app file wins. Anything but a plain
+/// numeric AppID finds nothing, so the id can't steer the lookup out of
+/// the cache directory.
+pub fn find_game_art(steam_root: &Path, app_id: &str) -> GameArt {
+    if app_id.is_empty() || !app_id.bytes().all(|b| b.is_ascii_digit()) {
+        return GameArt::default();
+    }
+    let cache = library_cache_dir(steam_root);
+    let find = |name: &str| {
+        [cache.join(app_id).join(name), cache.join(format!("{app_id}_{name}"))]
+            .into_iter()
+            .find(|p| p.is_file())
+    };
+    GameArt {
+        cover: find("library_600x900.jpg"),
+        hero: find("library_hero.jpg"),
+        logo: find("logo.png"),
+    }
+}
+
 pub fn find_library_folders(steam_root: &Path) -> Result<Vec<PathBuf>, SteamError> {
     let vdf_path = steam_root.join("steamapps/libraryfolders.vdf");
     let value = parse_vdf_file(&vdf_path)?;
@@ -322,5 +361,61 @@ mod tests {
         assert_eq!(games[0].app_id, "1222680");
         assert_eq!(games[0].name, "Need for Speed Heat");
         assert!(games[0].install_dir.ends_with("Need for Speed Heat"));
+    }
+
+    fn touch(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"").unwrap();
+    }
+
+    #[test]
+    fn finds_art_in_per_app_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = library_cache_dir(dir.path());
+        for name in ["library_600x900.jpg", "library_hero.jpg", "logo.png"] {
+            touch(&cache.join("1222680").join(name));
+        }
+        let art = find_game_art(dir.path(), "1222680");
+        assert_eq!(art.cover, Some(cache.join("1222680/library_600x900.jpg")));
+        assert_eq!(art.hero, Some(cache.join("1222680/library_hero.jpg")));
+        assert_eq!(art.logo, Some(cache.join("1222680/logo.png")));
+    }
+
+    #[test]
+    fn finds_art_in_flat_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = library_cache_dir(dir.path());
+        for name in ["library_600x900.jpg", "library_hero.jpg", "logo.png"] {
+            touch(&cache.join(format!("1222680_{name}")));
+        }
+        let art = find_game_art(dir.path(), "1222680");
+        assert_eq!(art.cover, Some(cache.join("1222680_library_600x900.jpg")));
+        assert_eq!(art.hero, Some(cache.join("1222680_library_hero.jpg")));
+        assert_eq!(art.logo, Some(cache.join("1222680_logo.png")));
+    }
+
+    #[test]
+    fn per_app_layout_wins_and_missing_files_are_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = library_cache_dir(dir.path());
+        touch(&cache.join("1222680/library_hero.jpg"));
+        touch(&cache.join("1222680_library_hero.jpg"));
+        touch(&cache.join("1222680_logo.png"));
+        let art = find_game_art(dir.path(), "1222680");
+        assert_eq!(art.hero, Some(cache.join("1222680/library_hero.jpg")));
+        assert_eq!(art.logo, Some(cache.join("1222680_logo.png")));
+        assert_eq!(art.cover, None);
+    }
+
+    #[test]
+    fn rejects_non_numeric_app_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = library_cache_dir(dir.path());
+        // What "../librarycache" would resolve to if it were joined blindly.
+        touch(&cache.join("librarycache/library_hero.jpg"));
+        touch(&cache.join("../librarycache/library_hero.jpg"));
+        for id in ["", "../librarycache", "12a", "1/2"] {
+            assert_eq!(find_game_art(dir.path(), id), GameArt::default(), "id {id:?}");
+        }
     }
 }
