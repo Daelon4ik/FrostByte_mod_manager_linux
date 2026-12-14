@@ -101,8 +101,12 @@
           selected &&
           updatePrefs({ lastProfileByGame: { ...prefs.lastProfileByGame, [selected.app_id]: path } })}
         onSelectGame={selectGame}
+        onCloseMods={() => (modsOpen = false)}
         onBusyChange={(b) => (locked = b)}
-        onModsInfo={(i) => (modsInfo = i)}
+        onModsInfo={(i) => {
+          modsInfo = i;
+          if (i.count === null) modsOpen = false;
+        }}
       />
     {/key}
   {/if}

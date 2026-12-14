@@ -4,8 +4,9 @@
   import { onDestroy } from "svelte";
   import { convertFileSrc, invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import { ask } from "@tauri-apps/plugin-dialog";
+  import { ask, open } from "@tauri-apps/plugin-dialog";
   import CoverStrip from "./CoverStrip.svelte";
+  import ModsPanel from "./ModsPanel.svelte";
   import MoreMenu from "./MoreMenu.svelte";
   import ProfilePicker from "./ProfilePicker.svelte";
   import SidePanel from "./SidePanel.svelte";
@@ -31,6 +32,7 @@
   export let savedProfilePath: string | undefined;
   export let onProfileChosen: (path: string) => void;
   export let onSelectGame: (g: GameInfo) => void;
+  export let onCloseMods: () => void;
   /** True while applying/launching — App locks game switching and the top bar. */
   export let onBusyChange: (busy: boolean) => void;
   /** For the top bar's «МОДЫ» button: count, or null + why it's disabled. */
@@ -176,6 +178,28 @@
     }
   }
 
+  /** A profile edit (toggle/move/add/remove); the backend returns the fresh view. */
+  async function mutate(cmd: string, args: Record<string, unknown> = {}) {
+    if (!profile) return;
+    busy = true;
+    error = null;
+    try {
+      view = await invoke<ProfileView>(cmd, { path: profile.path, ...args });
+    } catch (e) {
+      error = errText(e);
+      // Resync controls the user already flipped (e.g. a checkbox).
+      await selectProfile(profile);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function addMods() {
+    const selected = await open({ multiple: true, filters: [{ name: "Frosty mod", extensions: ["fbmod"] }] });
+    if (!selected || selected.length === 0) return;
+    await mutate("add_mods_to_profile", { fbmodPaths: selected });
+  }
+
   /** Runs a one-off action with the screen locked; errors land in `error`. */
   async function run(action: () => Promise<void>) {
     busy = true;
@@ -310,6 +334,19 @@
       />
     </svelte:fragment>
   </SidePanel>
+
+  {#if modsOpen && supported && view}
+    <ModsPanel
+      {view}
+      {locked}
+      onClose={onCloseMods}
+      onToggle={(index, enabled) => mutate("set_mod_enabled", { modIndex: index, enabled })}
+      onRemove={(index) => mutate("remove_mod_from_profile", { modIndex: index })}
+      onAdd={addMods}
+      onMoveTo={(index, position) => mutate("set_mod_position", { modIndex: index, position })}
+      onStep={(index, direction) => mutate("move_mod", { modIndex: index, direction })}
+    />
+  {/if}
 
   <CoverStrip
     {games}
