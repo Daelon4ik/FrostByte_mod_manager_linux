@@ -439,6 +439,22 @@ fn move_mod(cache: tauri::State<'_, ModInfoCache>, path: String, mod_index: usiz
     })
 }
 
+/// Moves `mod_index` to `position` in load order (drag-and-drop in the mods
+/// panel); see `Profile::set_mod_position`.
+#[tauri::command(async)]
+fn set_mod_position(
+    cache: tauri::State<'_, ModInfoCache>,
+    path: String,
+    mod_index: usize,
+    position: usize,
+) -> CmdResult<ProfileView> {
+    edit_profile(&cache, &path, |profile| {
+        check_index(profile, mod_index)?;
+        profile.set_mod_position(mod_index, position);
+        Ok(())
+    })
+}
+
 // ---------------------------------------------------------------- apply
 
 /// One apply/remove at a time: both rewrite the same `ModData`, and the
@@ -535,6 +551,7 @@ pub fn run() {
             remove_mod_from_profile,
             set_mod_enabled,
             move_mod,
+            set_mod_position,
             apply_profile,
         ])
         .run(tauri::generate_context!())

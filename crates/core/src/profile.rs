@@ -66,6 +66,22 @@ impl Profile {
         mods.sort_by_key(|m| m.order);
         mods
     }
+
+    /// Moves `mods[mod_index]` to `position` in load order (0 = loads
+    /// first), clamped to the last slot. Every `order` is renumbered to
+    /// 0..n-1, so duplicate or gapped values from a hand-edited TOML are
+    /// normalized. Array positions (and so each mod's index) don't change.
+    /// The caller checks `mod_index < mods.len()`.
+    pub fn set_mod_position(&mut self, mod_index: usize, position: usize) {
+        debug_assert!(mod_index < self.mods.len());
+        let mut by_order: Vec<usize> = (0..self.mods.len()).collect();
+        by_order.sort_by_key(|&i| self.mods[i].order);
+        by_order.retain(|&i| i != mod_index);
+        by_order.insert(position.min(by_order.len()), mod_index);
+        for (rank, &i) in by_order.iter().enumerate() {
+            self.mods[i].order = rank as u32;
+        }
+    }
 }
 
 /// How one enabled mod overlaps with the others. See [`analyze_conflicts`].
@@ -191,5 +207,56 @@ mod tests {
             .map(|m| m.id.as_str())
             .collect();
         assert_eq!(active, vec!["first", "second"]);
+    }
+
+    fn profile_with_orders(orders: &[u32]) -> Profile {
+        Profile {
+            game: GameRef {
+                id: "nfs-heat".to_string(),
+                path: PathBuf::from("/games/Need for Speed Heat"),
+            },
+            mods: orders
+                .iter()
+                .enumerate()
+                .map(|(i, &order)| ModEntry {
+                    id: format!("m{i}"),
+                    source: PathBuf::from(format!("m{i}.fbmod")),
+                    enabled: true,
+                    order,
+                })
+                .collect(),
+        }
+    }
+
+    fn ids_in_order(p: &Profile) -> Vec<&str> {
+        let mut mods: Vec<&ModEntry> = p.mods.iter().collect();
+        mods.sort_by_key(|m| m.order);
+        mods.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    #[test]
+    fn set_mod_position_moves_down_and_up() {
+        let mut p = profile_with_orders(&[0, 1, 2, 3]);
+        p.set_mod_position(0, 2);
+        assert_eq!(ids_in_order(&p), ["m1", "m2", "m0", "m3"]);
+        p.set_mod_position(3, 0);
+        assert_eq!(ids_in_order(&p), ["m3", "m1", "m2", "m0"]);
+    }
+
+    #[test]
+    fn set_mod_position_normalizes_duplicate_and_gapped_orders() {
+        let mut p = profile_with_orders(&[5, 5, 9, 2]); // m3, m0, m1, m2 (stable for ties)
+        p.set_mod_position(2, 0);
+        let mut orders: Vec<u32> = p.mods.iter().map(|m| m.order).collect();
+        orders.sort();
+        assert_eq!(orders, [0, 1, 2, 3]);
+        assert_eq!(ids_in_order(&p), ["m2", "m3", "m0", "m1"]);
+    }
+
+    #[test]
+    fn set_mod_position_clamps_past_end() {
+        let mut p = profile_with_orders(&[0, 1, 2]);
+        p.set_mod_position(0, 99);
+        assert_eq!(ids_in_order(&p), ["m1", "m2", "m0"]);
     }
 }
