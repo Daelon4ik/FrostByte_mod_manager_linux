@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { blockReason, layerBadge, playMode, profileSummary } from "./launcher";
+import { blockReason, latestOnly, layerBadge, modsButton, playMode, profileSummary } from "./launcher";
 import type { AppliedState, GameStatus, ModView, ProfileView } from "./types";
 
 function mod(partial: Partial<ModView>): ModView {
@@ -89,6 +89,12 @@ describe("playMode", () => {
 });
 
 describe("blockReason", () => {
+  test("a selected profile whose view isn't loaded blocks launching", () => {
+    expect(blockReason({ mode: "vanilla", running: false, view: null, pendingProfile: true })).toBe(
+      "Профиль не загружен.",
+    );
+  });
+
   test("a running game blocks any launch", () => {
     expect(blockReason({ mode: "vanilla", running: true, view: null })).toBe("Игра запущена.");
   });
@@ -111,4 +117,37 @@ describe("blockReason", () => {
   test("nothing wrong means no reason", () => {
     expect(blockReason({ mode: "with-mods", running: false, view: view([mod({})]) })).toBeNull();
   });
+});
+
+describe("modsButton", () => {
+  test("unsupported game: disabled with a reason", () => {
+    expect(modsButton({ supported: false, hasProfile: true, view: null })).toEqual({
+      count: null,
+      disabledReason: "Установка модов для этой игры пока не поддерживается.",
+    });
+  });
+
+  test("no profile: disabled with a reason", () => {
+    expect(modsButton({ supported: true, hasProfile: false, view: null })).toEqual({
+      count: null,
+      disabledReason: "Сначала создайте профиль.",
+    });
+  });
+
+  test("profile still loading: not a reason to close the panel", () => {
+    expect(modsButton({ supported: true, hasProfile: true, view: null })).toEqual({ count: null, disabledReason: null });
+  });
+
+  test("loaded profile: enabled-mod count", () => {
+    const v = view([mod({ enabled: true }), mod({ enabled: false })]);
+    expect(modsButton({ supported: true, hasProfile: true, view: v })).toEqual({ count: 1, disabledReason: null });
+  });
+});
+
+test("latestOnly: only the most recent request is current", () => {
+  const latest = latestOnly();
+  const a = latest.next();
+  const b = latest.next();
+  expect(latest.isCurrent(a)).toBe(false);
+  expect(latest.isCurrent(b)).toBe(true);
 });

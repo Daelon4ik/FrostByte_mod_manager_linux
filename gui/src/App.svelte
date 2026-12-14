@@ -105,7 +105,7 @@
         onBusyChange={(b) => (locked = b)}
         onModsInfo={(i) => {
           modsInfo = i;
-          if (i.count === null) modsOpen = false;
+          if (i.disabledReason !== null) modsOpen = false;
         }}
       />
     {/key}

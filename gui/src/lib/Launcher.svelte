@@ -10,7 +10,7 @@
   import MoreMenu from "./MoreMenu.svelte";
   import ProfilePicker from "./ProfilePicker.svelte";
   import SidePanel from "./SidePanel.svelte";
-  import { blockReason, layerBadge, playMode, profileSummary } from "./launcher";
+  import { blockReason, latestOnly, layerBadge, modsButton, playMode, profileSummary } from "./launcher";
   import { pickSaved } from "./prefs";
   import type {
     AppliedState,
@@ -71,18 +71,12 @@
   $: supported = status?.install_supported ?? game.install_supported;
   $: running = status?.running ?? false;
   $: mode = playMode(view, supported);
-  $: reason = blockReason({ mode, running, view });
+  $: reason = blockReason({ mode, running, view, pendingProfile: supported && !!profile });
   $: badge = layerBadge(view, status);
   $: summary = view ? profileSummary(view) : null;
   $: locked = busy || applying || launching;
   $: onBusyChange(applying || launching);
-  $: onModsInfo(
-    !supported
-      ? { count: null, disabledReason: "Установка модов для этой игры пока не поддерживается." }
-      : !view
-        ? { count: null, disabledReason: "Сначала создайте профиль." }
-        : { count: summary?.enabled ?? 0, disabledReason: null },
-  );
+  $: onModsInfo(modsButton({ supported, hasProfile: !!profile, view }));
 
   $: gameArt = art[game.app_id];
   $: heroUrl = gameArt?.hero ? convertFileSrc(gameArt.hero) : null;
@@ -111,15 +105,26 @@
     if (next?.path !== profile?.path || !view) await selectProfile(next);
   }
 
+  /** Profile loads/edits in flight; only the latest may set `view`. */
+  const loads = latestOnly();
+
   async function selectProfile(p: ProfileSummary | null) {
     profile = p;
     view = null;
     if (!p) return;
     onProfileChosen(p.path);
+    await reloadView();
+  }
+
+  /** Reloads the current profile's view, keeping the old one until it arrives. */
+  async function reloadView() {
+    if (!profile) return;
+    const token = loads.next();
     try {
-      view = await invoke<ProfileView>("load_profile_view", { path: p.path });
+      const v = await invoke<ProfileView>("load_profile_view", { path: profile.path });
+      if (loads.isCurrent(token)) view = v;
     } catch (e) {
-      error = errText(e);
+      if (loads.isCurrent(token)) error = errText(e);
     }
   }
 
@@ -183,12 +188,14 @@
     if (!profile) return;
     busy = true;
     error = null;
+    const token = loads.next();
     try {
-      view = await invoke<ProfileView>(cmd, { path: profile.path, ...args });
+      const v = await invoke<ProfileView>(cmd, { path: profile.path, ...args });
+      if (loads.isCurrent(token)) view = v;
     } catch (e) {
       error = errText(e);
       // Resync controls the user already flipped (e.g. a checkbox).
-      await selectProfile(profile);
+      await reloadView();
     } finally {
       busy = false;
     }
