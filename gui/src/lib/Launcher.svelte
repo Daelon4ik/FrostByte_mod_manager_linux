@@ -300,6 +300,8 @@
     {badge}
     {summary}
     {supported}
+    {running}
+    {locked}
     play={{ label: playLabel, disabled: locked || !!reason, progress: applying ? progress : null }}
     blockText={applying || running ? null : reason}
     {message}

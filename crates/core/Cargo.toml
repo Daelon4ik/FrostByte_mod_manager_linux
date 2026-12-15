@@ -10,7 +10,6 @@ serde_json.workspace = true
 toml.workspace = true
 thiserror.workspace = true
 sha1.workspace = true
-modmgr-oodle = { path = "../oodle" }
-
-[dev-dependencies]
+sha2 = "0.10"
 tempfile = "3"
+modmgr-oodle = { path = "../oodle" }

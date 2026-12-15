@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Tone } from "./launcher";
   import type { ApplyProgress, GameInfo } from "./types";
+  import CameraToolkit from "./CameraToolkit.svelte";
   import UnresolvedList from "./UnresolvedList.svelte";
   import { plural } from "./util";
 
@@ -9,6 +10,8 @@
   export let badge: { tone: Tone; label: string };
   export let summary: { enabled: number; total: number; assets: number } | null;
   export let supported: boolean;
+  export let running: boolean;
+  export let locked: boolean;
   export let play: { label: string; disabled: boolean; progress: ApplyProgress | null };
   export let blockText: string | null;
   export let message: string | null;
@@ -67,6 +70,10 @@
       </button>
       <slot name="more" />
     </div>
+
+    {#if game.app_id === "1222680"}
+      <CameraToolkit {running} disabled={locked} />
+    {/if}
 
     {#if play.progress?.detail}
       <p class="mono detail" title={play.progress.detail}>{play.progress.detail}</p>

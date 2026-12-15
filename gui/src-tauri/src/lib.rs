@@ -10,7 +10,7 @@ use modmgr_core::applied::{self, AppliedState, LayerStatus};
 use modmgr_core::install::InstallProgress;
 use modmgr_core::profile::{GameRef, ModEntry, Profile};
 use modmgr_core::steam::SteamGame;
-use modmgr_core::{fbmod, frostbite_games, launch, proton};
+use modmgr_core::{camera_toolkit, fbmod, frostbite_games, launch, proton};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
@@ -99,6 +99,44 @@ fn launch_game(app_id: String, game_path: String, with_mods: bool) -> CmdResult<
 fn remove_mod_layer(game_path: String) -> CmdResult<()> {
     let _guard = APPLY_LOCK.try_lock().map_err(|_| "идёт применение модов — дождитесь окончания")?;
     applied::remove_layer(Path::new(&game_path)).map_err(err)
+}
+
+// ------------------------------------------------------- Camera Toolkit
+
+fn camera_dir(app: &tauri::AppHandle) -> CmdResult<PathBuf> {
+    Ok(app.path().app_data_dir().map_err(err)?.join("CamToolKitV2"))
+}
+
+#[tauri::command(async)]
+fn load_camera_toolkit(app: tauri::AppHandle, archive: Option<PathBuf>) -> CmdResult<Option<String>> {
+    let dir = camera_dir(&app)?;
+    if dir.exists() {
+        return camera_toolkit::load(&dir).map(Some);
+    }
+    // On first open, recognize the original download in the XDG downloads
+    // folder. Import verifies the exact archive before extracting any files.
+    let candidate = archive.or_else(|| {
+        let path = app.path().download_dir().ok()?.join("122e33-[NFSH]CamToolKitV2.1.2.rar");
+        path.is_file().then_some(path)
+    });
+    candidate.map(|path| camera_toolkit::import(&dir, &path)).transpose()
+}
+
+#[tauri::command(async)]
+fn save_camera_settings(app: tauri::AppHandle, original: String, updated: String) -> CmdResult<()> {
+    camera_toolkit::save(&camera_dir(&app)?, &original, &updated)
+}
+
+#[tauri::command]
+async fn launch_camera_toolkit(app: tauri::AppHandle) -> CmdResult<()> {
+    static LAUNCH_LOCK: Mutex<()> = Mutex::new(());
+    let dir = camera_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = LAUNCH_LOCK.try_lock().map_err(|_| "Camera Toolkit уже запускается")?;
+        camera_toolkit::launch(&dir)
+    })
+    .await
+    .map_err(err)?
 }
 
 // ------------------------------------------------------------- profiles
@@ -556,6 +594,9 @@ pub fn run() {
             game_art,
             game_status,
             launch_game,
+            load_camera_toolkit,
+            save_camera_settings,
+            launch_camera_toolkit,
             remove_mod_layer,
             list_profiles,
             create_profile,

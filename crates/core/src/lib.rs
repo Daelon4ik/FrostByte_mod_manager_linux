@@ -1,4 +1,5 @@
 pub mod applied;
+pub mod camera_toolkit;
 pub mod dbobject;
 pub mod fbmod;
 pub mod frostbite_games;
